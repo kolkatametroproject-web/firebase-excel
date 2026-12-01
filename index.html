@@ -2014,8 +2014,8 @@ tr:hover { background: #fcfcfd; }
     </div>
     <div id="paymentMode-cancelcredits" class="hidden">
       <div class="pay-panel" style="border-top:4px solid #dc2626;">
-        <h3 style="margin-top:0;color:#991b1b;"><i class="fas fa-clock"></i> Payment Credits: 24-Hour Cancellation Window</h3>
-        <p class="pay-muted">All member payment credits are listed below. Admin can cancel a credit only within 24 hours of its original credit/approval timestamp. Credits older than 24 hours are locked. This also applies to credits created before this update.</p>
+        <h3 style="margin-top:0;color:#991b1b;"><i class="fas fa-clock"></i> Payment Credits: Admin Cancellation at Any Time</h3>
+        <p class="pay-muted">All member payment credits are listed below. Admin can cancel any approved payment at any time. A mandatory reason is recorded and an email notification is sent to the affected student.</p>
         <div id="mrpspCancelCreditsList"><p class="pay-muted">Loading payment credits...</p></div>
       </div>
     </div>
@@ -2040,7 +2040,7 @@ tr:hover { background: #fcfcfd; }
     <div id="paymentMode-studentwise" class="hidden">
       <section class="pay-panel">
         <h3><i class="fas fa-users"></i> Student-wise Payment Overview</h3>
-        <p class="pay-muted">Administrator-only consolidated view of each student's calculated dues, verified payments and outstanding balance.</p>
+        <p class="pay-muted">Project members can view the student-wise summary of dues, gross verified payments, completed refunds and carry-forward / outstanding dues. Personal email addresses, UTRs and individual receipts are not shown in this shared view.</p>
         <div id="mrpspStudentWiseSummary" class="pay-grid"></div>
         <div id="mrpspStudentWiseTable" class="pay-table-wrap" style="margin-top:16px;">Loading student payment data…</div>
       </section>
@@ -3928,7 +3928,7 @@ window.openMemberPaymentTab = function () {
 window.togglePaymentMode = function (mode) {
   const allowed = ['student', 'studentwise', 'previous', 'dues', 'bill', 'breakup', 'refund', 'verify', 'qr', 'requestall', 'cancelcredits'];
   if (!allowed.includes(mode)) mode = 'student';
-  if (['verify', 'qr', 'studentwise', 'previous', 'breakup', 'requestall', 'cancelcredits'].includes(mode) && !isAdmin) {
+  if (['verify', 'qr', 'previous', 'breakup', 'requestall', 'cancelcredits'].includes(mode) && !isAdmin) {
     alert('Administrator access required.');
     mode = 'dues';
   }
@@ -4120,7 +4120,7 @@ window.mrpspInitPaymentFeatures = function () {
   document.getElementById("btnPaymentVerify")?.classList.toggle("hidden", !isAdmin);
   document.getElementById("btnPaymentCancelCredits")?.classList.toggle("hidden", !isAdmin);
   document.getElementById("btnPaymentQr")?.classList.toggle("hidden", !isAdmin);
-  document.getElementById("btnPaymentStudentWise")?.classList.toggle("hidden", !isAdmin);
+  document.getElementById("btnPaymentStudentWise")?.classList.add("hidden");
   document.getElementById("btnPaymentBreakup")?.classList.toggle("hidden", !isAdmin);
   window.togglePaymentMode("student");
   // Member Payment is a dedicated top-level application tab, separate from Project Funds.
@@ -18723,14 +18723,9 @@ function mrpspBuildDues(){
   const requests=Object.entries(mrpspPaymentCache.requests||{}).map(([key,v])=>({key,...v}));
   const approvedPayments={};
   const syncedRefundKeys = new Set();
-  finance.filter(x=>(x.source==="VERIFIED_MEMBER_PAYMENT" || x.source==="STUDENT_REFUND_DUE_SETTLEMENT") && x.status==="Approved").forEach(x=>{
+  finance.filter(x=>x.source==="VERIFIED_MEMBER_PAYMENT" && x.status==="Approved").forEach(x=>{
     if(x.studentUid)approvedPayments[x.studentUid]=(approvedPayments[x.studentUid]||0)+(Number(x.amount)||0);
     if(x.source==="STUDENT_REFUND_DUE_SETTLEMENT" && x.refundKey) syncedRefundKeys.add(x.refundKey);
-  });
-  Object.entries(mrpspPaymentCache.refunds||{}).forEach(([rk, r])=>{
-    if(r && r.workflowType==="STUDENT_WISE_REFUND" && r.mode==="DUE_CLEAR" && r.status==="CLOSED" && r.studentUid && !syncedRefundKeys.has(rk)){
-      approvedPayments[r.studentUid]=(approvedPayments[r.studentUid]||0)+(Number(r.amount)||0);
-    }
   });
   // Include older verified requests if the linked finance entry predates studentUid tagging.
   requests.filter(x=>x.type==="PROJECT_PAYMENT_VERIFICATION"&&(x.status==="VERIFIED"||x.verified===true)).forEach(req=>{
@@ -18751,7 +18746,7 @@ function mrpspBuildDues(){
 function mrpspRenderPaymentViews(mode){
   const model=mrpspBuildDues();
   const admin=isAdmin===true;
-  document.getElementById("btnPaymentStudentWise")?.classList.toggle("hidden",!admin);
+  document.getElementById("btnPaymentStudentWise")?.classList.remove("hidden");
   document.getElementById("btnPaymentPrevious")?.classList.toggle("hidden",!admin);
   document.getElementById("btnPaymentBreakup")?.classList.toggle("hidden",!admin);
   document.getElementById("btnPaymentRequestAll")?.classList.toggle("hidden",!admin);
@@ -18803,14 +18798,13 @@ window.mrpspSendPaymentRequestToAll = async function(){
 function mrpspRenderStudentWise(model){
   const host=document.getElementById("mrpspStudentWiseTable"),summary=document.getElementById("mrpspStudentWiseSummary");
   if(!host||!summary)return;
-  if(!isAdmin){host.innerHTML="Administrator access required.";return;}
   summary.innerHTML=[
     ["Approved asset purchases",mrpspMoney(model.assetTotal)],
     ["Active dues waivers",mrpspMoney(model.exemptionTotal)],
     ["Per-student due",mrpspMoney(model.perStudent)],
     ["Students liable",model.liableCount]
   ].map(x=>`<div class="pay-stat"><span class="pay-muted">${x[0]}</span><b>${x[1]}</b></div>`).join("");
-  host.innerHTML=`<table><thead><tr><th>Student</th><th>Email</th><th>Due</th><th>Verified paid</th><th>Balance</th><th>Category</th><th>Statement</th></tr></thead><tbody>${model.rows.map(s=>`<tr><td><b>${mrpspSafe(mrpspName(s))}</b></td><td>${mrpspSafe(s.email)}</td><td>${mrpspMoney(s.due)}</td><td>${mrpspMoney(s.paid)}</td><td><b style="color:${s.balance<0?'#15803d':s.balance>0?'#b45309':'inherit'}">${s.balance<0?'-'+mrpspMoney(Math.abs(s.balance)):mrpspMoney(s.balance)}</b>${s.balance<0?'<div class="pay-muted">Credit carried forward</div>':''}</td><td>${s.exempt?'<span class="pay-chip warn">FIXED FOR PERIOD</span>':'<span class="pay-chip ok">DYNAMIC SHARE</span>'}</td><td><button class="info" onclick="window.mrpspOpenStudentStatement('${mrpspSafe(s.uid)}')">VIEW</button></td></tr>`).join("")||'<tr><td colspan="7">No student accounts found.</td></tr>'}</tbody></table>`;
+  host.innerHTML=`<table><thead><tr><th>Student</th><th>Calculated dues</th><th>Gross verified payments</th><th>Completed refunds</th><th>Carry Forward / Outstanding Due</th><th>Category</th></tr></thead><tbody>${model.rows.map(s=>`<tr><td><b>${mrpspSafe(mrpspName(s))}</b></td><td>${mrpspMoney(s.due)}</td><td>${mrpspMoney(s.grossPaid ?? s.paid)}</td><td>${mrpspMoney(s.refundedTotal || 0)}</td><td><b style="color:${s.balance<0?'#15803d':s.balance>0?'#b45309':'inherit'}">${s.balance<0?mrpspMoney(Math.abs(s.balance))+' credit':mrpspMoney(s.balance)+' due'}</b></td><td>${s.exempt?'<span class="pay-chip warn">FIXED FOR PERIOD</span>':'<span class="pay-chip ok">DYNAMIC SHARE</span>'}</td></tr>`).join("")||'<tr><td colspan="6">No student accounts found.</td></tr>'}</tbody></table>`;
 }
 
 window.mrpspOpenStudentStatement=function(uid){
@@ -18851,7 +18845,8 @@ window.mrpspRenderSelectedDues=function(){
   window.mrpspCurrentReceipt=receiptData;
   host.innerHTML=`<div class="pay-grid">
     <div class="pay-stat"><span class="pay-muted">Calculated dues</span><b>${mrpspMoney(student.due)}</b></div>
-    <div class="pay-stat"><span class="pay-muted">Admin-verified payments</span><b>${mrpspMoney(student.paid)}</b></div>
+    <div class="pay-stat"><span class="pay-muted">Admin-verified payments (gross)</span><b>${mrpspMoney(student.grossPaid ?? student.paid)}</b></div>
+    <div class="pay-stat"><span class="pay-muted">Completed refunds (deducted)</span><b>${mrpspMoney(student.refundedTotal || 0)}</b></div>
     <div class="pay-stat"><span class="pay-muted">${student.balance<0?'Credit carried forward':'Outstanding balance'}</span><b style="color:${student.balance>0?'#b45309':'#15803d'}">${student.balance<0?'-'+mrpspMoney(Math.abs(student.balance)):mrpspMoney(student.balance)}</b></div>
     <div class="pay-stat"><span class="pay-muted">Account category</span><b>${student.exempt?'FIXED DUES PERIOD':'DYNAMIC DUES'}</b></div>
   </div>
@@ -19739,7 +19734,7 @@ window.mrpspRenderRefunds = mrpspRenderRefunds;
 
 
 // ================================================================
-// PAYMENT RECEIPT + 24-HOUR ADMIN REVERSAL
+// PAYMENT RECEIPT + ADMIN PAYMENT CANCELLATION
 // Receipt is generated only for a payment verified by an Admin.
 // ================================================================
 window.mrpspDownloadPaidReceipt = function(requestKey){
@@ -19841,7 +19836,7 @@ window.mrpspDownloadPaidReceipt = function(requestKey){
 })();
 
 // Admin approves only after entering the complete UTR/reference ID.
-// The approval timestamp starts the 24-hour cancellation window.
+// Admin can cancel an approved payment at any time; the reason and audit details are retained.
 window.mrpspVerifyAndCreditPayment = async function(requestKey){
   if(!isAdmin || !auth.currentUser) return alert("Only an administrator can verify and credit a payment.");
   try{
@@ -19890,10 +19885,10 @@ window.mrpspVerifyAndCreditPayment = async function(requestKey){
       if(recipient){
         const approvedPayment={...payment,utr:utr.trim(),transactionUtr:utr.trim(),verifiedAt,verifiedBy:auth.currentUser.email||"",verificationNote:note.trim()};
         await window.mrpspSendPaymentEmail(recipient,user.name||payment.studentName||payment.payerName,"PAYMENT APPROVED",approvedPayment,
-          `Payment approved and credited. Full UTR: ${utr.trim()}. Approved by: ${auth.currentUser.email||"Administrator"}. Approved at: ${new Date(verifiedAt).toLocaleString("en-IN")}. Admin cancellation is available for 24 hours.`);
+          `Payment approved and credited. Full UTR: ${utr.trim()}. Approved by: ${auth.currentUser.email||"Administrator"}. Approved at: ${new Date(verifiedAt).toLocaleString("en-IN")}. Admin cancellation is available at any time with a recorded reason.`);
       }
     }catch(mailErr){console.warn("Payment approval email could not be sent",mailErr);}
-    alert("Payment verified and credited. The paid receipt now includes the complete UTR and approval details. Admin cancellation is available for 24 hours.");
+    alert("Payment verified and credited. The paid receipt now includes the complete UTR and approval details. Admin cancellation is available at any time with a recorded reason.");
     window.mrpspLoadPaymentReviewQueue();
     window.mrpspLoadMemberPaymentDashboard?.("dues");
   }catch(err){
@@ -19915,16 +19910,13 @@ window.mrpspPaymentCreditTimestamp = function(payment, finance){
 };
 window.mrpspPaymentCancellationState = function(payment,finance){
   const stamp=window.mrpspPaymentCreditTimestamp(payment,finance);
-  if(!stamp)return {allowed:false,stamp:null,remaining:0,reason:"Original credit timestamp is missing. This record is locked for safety."};
-  const elapsed=Date.now()-stamp, remaining=24*60*60*1000-elapsed;
-  if(elapsed<0)return {allowed:false,stamp,remaining:0,reason:"Credit timestamp is in the future. This record is locked."};
-  return {allowed:remaining>=0,stamp,remaining:Math.max(0,remaining),reason:remaining>=0?"Within 24-hour cancellation window":"24-hour cancellation window has expired"};
+  return {allowed:true,stamp,remaining:null,reason:"Administrator may cancel this payment at any time; a reason is mandatory."};
 };
 
-// Admin cancellation is strictly limited to the first 24 hours from the original credit timestamp.
+// Admin may cancel any approved member payment at any time; every cancellation is audited and emailed.
 window.mrpspCancelApprovedPayment = async function(requestKey, financeKeyOverride){
   if(!isAdmin || !auth.currentUser) return alert("Only an administrator can cancel a payment.");
-  const reason=prompt("Enter the mandatory reason for cancelling this payment. Cancellation is allowed only within 24 hours of the original credit timestamp:");
+  const reason=prompt("Enter the mandatory reason for cancelling this payment. Admin cancellation is allowed at any time:");
   if(reason===null)return;
   if(!reason.trim())return alert("Cancellation reason is required.");
   try{
@@ -19943,8 +19935,6 @@ window.mrpspCancelApprovedPayment = async function(requestKey, financeKeyOverrid
     if(finance.type!=="CREDIT" || !(finance.source==="VERIFIED_MEMBER_PAYMENT" || finance.legacyPaymentLinked===true || finance.source==="PRE_FEATURE_MASTER_LEDGER_PAYMENT" || finance.paymentRequestKey))return alert("This is not a recognised member payment credit.");
     if(finance.status==="Cancelled"||payment.status==="CANCELLED")return alert("This payment is already cancelled.");
     if(finance.status!=="Approved")return alert("Only an approved credit can be cancelled.");
-    const windowState=window.mrpspPaymentCancellationState(payment,finance);
-    if(!windowState.allowed)return alert(`Cannot cancel this payment. ${windowState.reason}. Only credits within 24 hours can be changed.`);
     const paymentId=finance.paymentId||payment.paymentId||finance.paymentRequestKey||financeKey;
     const now=Date.now();
     await update(financeRef,{status:"Cancelled",paymentId,paymentRequestKey:finance.paymentRequestKey||requestKey||null,cancelledAt:now,cancelledBy:auth.currentUser.email||auth.currentUser.uid,cancellationReason:reason.trim(),originalStatus:"Approved"});
@@ -19956,7 +19946,7 @@ window.mrpspCancelApprovedPayment = async function(requestKey, financeKeyOverrid
     }
     try{
       const uid=finance.studentUid||payment.createdBy||payment.studentUid;
-      if(uid){const userSnap=await get(projectAwareRef(`users/${uid}`));const user=userSnap.exists()?userSnap.val():{};const recipient=user.personalEmail1;
+      if(uid){const userSnap=await get(projectAwareRef(`users/${uid}`));const user=userSnap.exists()?userSnap.val():{};const recipient=user.personalEmail1||user.email||finance.studentEmail||payment.createdByEmail;
         if(recipient)await window.mrpspSendPaymentEmail(recipient,user.name||finance.studentName||payment.studentName||payment.payerName,"PAYMENT APPROVAL CANCELLED",{...payment,...finance,paymentId},`Payment ID: ${paymentId}. Amount: ${mrpspMoney(finance.amount)}. Reason: ${reason.trim()}. This payment credit has been cancelled by Admin and is no longer counted.`);
       }
     }catch(mailErr){console.warn("Cancellation email could not be sent",mailErr);}
@@ -19975,7 +19965,7 @@ window.mrpspLoadCancelablePaymentCredits = async function(){
   try{
     const [financeSnap,requestSnap]=await Promise.all([get(projectAwareRef("finance")),get(ref(db,"eoffice_requests"))]);
     const requests={};if(requestSnap.exists())requestSnap.forEach(ch=>{const v=ch.val();if(v?.type==="PROJECT_PAYMENT_VERIFICATION")requests[ch.key]={key:ch.key,...v};});
-    const rows=[];if(financeSnap.exists())financeSnap.forEach(ch=>{const f=ch.val();if(f?.type==="CREDIT"&&f?.source==="VERIFIED_MEMBER_PAYMENT"){
+    const rows=[];if(financeSnap.exists())financeSnap.forEach(ch=>{const f=ch.val();if(f?.type==="CREDIT"&&(f?.source==="VERIFIED_MEMBER_PAYMENT"||f?.legacyPaymentLinked===true||f?.source==="PRE_FEATURE_MASTER_LEDGER_PAYMENT")){
       const reqKey=f.paymentRequestKey||"",req=requests[reqKey]||{},state=window.mrpspPaymentCancellationState(req,f);
       rows.push({financeKey:ch.key,finance:f,request:req,requestKey:reqKey,state,paymentId:f.paymentId||req.paymentId||reqKey||ch.key});
     }});
@@ -19984,14 +19974,14 @@ window.mrpspLoadCancelablePaymentCredits = async function(){
     const esc=x=>String(x??"—").replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
     host.innerHTML=`<div class="pay-table-wrap"><table><thead><tr><th>Member</th><th>Amount</th><th>Credit / Approval Date</th><th>Payment ID</th><th>Status</th><th>Admin Action</th></tr></thead><tbody>${rows.map(r=>{
       const f=r.finance,stamp=r.state.stamp,active=f.status==="Approved",can=active&&r.state.allowed;
-      const status=f.status==="Cancelled"?"CANCELLED":active?(can?"CANCELLATION AVAILABLE":"LOCKED AFTER 24 HOURS"):String(f.status||"UNKNOWN");
+      const status=f.status==="Cancelled"?"CANCELLED":active?"APPROVED":String(f.status||"UNKNOWN");
       const action=can?`<button class="danger" type="button" onclick="window.mrpspCancelApprovedPayment('${esc(r.requestKey)}','${esc(r.financeKey)}')">DELETE / CANCEL CREDIT</button>`:`<span class="pay-chip ${f.status==="Cancelled"?"bad":"warn"}">${esc(status)}</span>`;
-      return `<tr><td>${esc(f.studentName||r.request.studentName||r.request.payerName||"Member")}<br><small>${esc(f.studentEmail||r.request.createdByEmail||"")}</small></td><td>${mrpspMoney(f.amount)}</td><td>${stamp?new Date(stamp).toLocaleString("en-IN"):"Timestamp unavailable"}</td><td style="word-break:break-all">${esc(r.paymentId)}</td><td>${esc(status)}${f.cancellationReason?`<br><small>${esc(f.cancellationReason)}</small>`:""}</td><td>${action}${can?`<br><small>${Math.floor(r.state.remaining/3600000)}h ${Math.floor((r.state.remaining%3600000)/60000)}m remaining</small>`:""}</td></tr>`;
+      return `<tr><td>${esc(f.studentName||r.request.studentName||r.request.payerName||"Member")}<br><small>${esc(f.studentEmail||r.request.createdByEmail||"")}</small></td><td>${mrpspMoney(f.amount)}</td><td>${stamp?new Date(stamp).toLocaleString("en-IN"):"Timestamp unavailable"}</td><td style="word-break:break-all">${esc(r.paymentId)}</td><td>${esc(status)}${f.cancellationReason?`<br><small>${esc(f.cancellationReason)}</small>`:""}</td><td>${action}</td></tr>`;
     }).join("")}</tbody></table></div>`;
   }catch(err){console.error(err);host.innerHTML=`<p style="color:#b91c1c">Could not load payment credits: ${String(err?.message||err).replace(/[<>]/g,"")}</p>`;}
 };
 
-// Admin review queue: pending requests plus approvals still inside their 24-hour reversal period.
+// Admin review queue: pending requests plus all verified payments available for cancellation.
 window.mrpspLoadPaymentReviewQueue = async function(){
   const panel=document.getElementById("mrpspAdminPaymentReviewPanel");
   const list=document.getElementById("mrpspAdminPaymentReviewList");
@@ -20021,7 +20011,7 @@ window.mrpspLoadPaymentReviewQueue = async function(){
       const paymentId=p.paymentId||p.key;
       return `<div style="border:1px solid #bbf7d0;border-radius:10px;padding:14px;margin:10px 0;background:#f0fdf4">
         <b>${safe(p.studentName||p.payerName)} · ${mrpspMoney(p.amount)}</b>
-        <div style="font-size:12px;color:#475569;margin:6px 0">Approved: ${new Date(p.verifiedAt).toLocaleString("en-IN")} | UTR: <b>${safe(p.utr||"—")}</b><br>Approved by: ${safe(p.verifiedBy)} <br>Payment ID: ${safe(paymentId)} | Admin cancellation: within 24 hours only</div>
+        <div style="font-size:12px;color:#475569;margin:6px 0">Approved: ${new Date(p.verifiedAt).toLocaleString("en-IN")} | UTR: <b>${safe(p.utr||"—")}</b><br>Approved by: ${safe(p.verifiedBy)} <br>Payment ID: ${safe(paymentId)} | Admin cancellation: available at any time with a mandatory reason</div>
         <button class="danger" onclick="window.mrpspCancelApprovedPayment('${p.key}')">CANCEL PAYMENT</button></div>`;
     }).join("");
   }catch(err){
@@ -20032,37 +20022,34 @@ window.mrpspLoadPaymentReviewQueue = async function(){
 
 
 
-// ADMIN SUBTAB: assign pre-feature payments from existing master-ledger credits.
+// Student payment accounting: gross verified payments minus every completed refund, then minus dues.
 (function(){
   const baseBuildDues = mrpspBuildDues;
   mrpspBuildDues = function(){
     const model=baseBuildDues();
+    // Use the same approved bill list shown to the student, not the finance summary total.
+    // This preserves the actual bill amount where an older finance link differs from its receipt amount.
+    const legacyPaidByStudent={};
     model.finance.filter(x=>(x.legacyPaymentLinked===true || x.source==="PRE_FEATURE_MASTER_LEDGER_PAYMENT")&&x.status==="Approved"&&x.studentUid)
-      .forEach(x=>{
-        const student=model.rows.find(st=>st.uid===x.studentUid);
-        if(student)student.paid += Number(x.amount)||0;
-      });
-    // A Credit-to-Account refund changes the student's carried-forward credit
-    // only after the refund workflow is fully CLOSED. Open/active and cancelled
-    // refund cases must never affect the dues or carry-forward calculation.
-    const closedAccountRefunds = {};
+      .forEach(x=>{legacyPaidByStudent[x.studentUid]=(legacyPaidByStudent[x.studentUid]||0)+(Number(x.amount)||0);});
+    const closedRefunds = {};
     Object.values(mrpspPaymentCache.refunds || {}).forEach(r=>{
-      if(!r || r.workflowType!=="STUDENT_WISE_REFUND" ||
-         r.mode!=="CREDIT_TO_ACCOUNT" || r.status!=="CLOSED" || !r.studentUid) return;
-      closedAccountRefunds[r.studentUid] =
-        (closedAccountRefunds[r.studentUid] || 0) + (Number(r.amount) || 0);
+      if(!r || r.workflowType!=="STUDENT_WISE_REFUND" || r.status!=="CLOSED" || !r.studentUid) return;
+      closedRefunds[r.studentUid]=(closedRefunds[r.studentUid]||0)+(Number(r.amount)||0);
     });
-
     model.rows.forEach(st=>{
-      const returnedToStudent = Number((closedAccountRefunds[st.uid] || 0).toFixed(2));
-      // Refunds paid back to the student reduce the net amount retained as payment.
-      // DUE_CLEAR refunds are deliberately excluded because they are adjusted
-      // against dues and are already represented as settlement payments above.
-      st.paid = Math.max(0, Number((st.paid - returnedToStudent).toFixed(2)));
-      st.refundedToAccount = returnedToStudent;
-      // Keep a signed balance: negative means credit carried forward.
-      st.balance = Number((st.due - st.paid).toFixed(2));
-      st.overpaid = Math.max(0, Number((st.paid - st.due).toFixed(2)));
+      const billPayments=mrpspBillApprovedPayments(st.uid).filter(p=>!p.dueSettlementPayment);
+      const billListGross=billPayments.reduce((sum,p)=>sum+(Number(p.amount)||0),0);
+      const grossPaid=Number((billListGross+(legacyPaidByStudent[st.uid]||0)).toFixed(2));
+      st.paid=grossPaid;
+      const refundedTotal=Number((closedRefunds[st.uid]||0).toFixed(2));
+      const netPaid=Number(Math.max(0,grossPaid-refundedTotal).toFixed(2));
+      st.grossPaid=grossPaid;
+      st.refundedTotal=refundedTotal;
+      st.netPaid=netPaid;
+      // Signed balance: negative means credit carried forward; positive means amount still due.
+      st.balance=Number((st.due-netPaid).toFixed(2));
+      st.overpaid=Math.max(0,Number((netPaid-st.due).toFixed(2)));
     });
     return model;
   };
@@ -20254,8 +20241,8 @@ window.mrpspRenderSelectedDues=function(){
       const isVerified=!p.legacyImported && !p.dueSettlementPayment && (p.status==="VERIFIED" || p.verified===true);
       let action="";
       if(p.status==="CANCELLED" || finance?.status==="Cancelled") action='<span style="font-weight:800;color:#b91c1c">CANCELLED</span>';
-      else if(isAdmin && isVerified && state.allowed && finance?.status==="Approved") action=`<button class="danger" style="padding:9px 16px;white-space:nowrap" onclick="window.mrpspCancelApprovedPayment('${mrpspSafe(p.key)}','${mrpspSafe(linked[0])}')">CANCEL PAYMENT</button><div style="font-size:10px;color:#64748b;margin-top:4px">Available for 24 hours after verification</div>`;
-      else if(isAdmin && isVerified) action=`<span title="${mrpspSafe(state.reason)}" style="font-size:11px;font-weight:700;color:#64748b">${state.reason.includes("expired")?"EXPIRED (24H)":"NOT CANCELLABLE"}</span>`;
+      else if(isAdmin && isVerified && state.allowed && finance?.status==="Approved") action=`<button class="danger" style="padding:9px 16px;white-space:nowrap" onclick="window.mrpspCancelApprovedPayment('${mrpspSafe(p.key)}','${mrpspSafe(linked[0])}')">CANCEL PAYMENT</button><div style="font-size:10px;color:#64748b;margin-top:4px">Available at any time with a recorded reason</div>`;
+      else if(isAdmin && isVerified) action=`<span title="${mrpspSafe(state.reason)}" style="font-size:11px;font-weight:700;color:#64748b">${"NOT CANCELLABLE"}</span>`;
       else if(p.dueSettlementPayment) action='<span style="font-size:11px;font-weight:700;color:#15803d">REFUND SETTLEMENT</span>';
       const statusLabel = p.legacyImported ? "HISTORICAL PAYMENT" : (p.dueSettlementPayment ? "DUE SETTLEMENT (PAID)" : mrpspSafe(p.status||"VERIFIED"));
       const noteText = p.legacyImported ? "Imported from Master Balance Sheet. UTR shown only if present in original ledger." : (p.verificationNote||"—");
@@ -20791,7 +20778,7 @@ window.mrpspDownloadPaidReceipt=function(requestKey){
         const finance=(window.mrpspPaymentCache?.finance||{});
         const linked=Object.entries(finance).find(([k,v])=>v?.paymentRequestKey===payment.key || v?.paymentId===id);
         const state=window.mrpspPaymentCancellationState(payment,linked?.[1]);
-        if(!state.allowed){const locked=document.createElement("span");locked.textContent=state.reason.includes("expired")?"LOCKED (24H PASSED)":"LOCKED";locked.style.cssText="font-size:10px;font-weight:700;color:#64748b";td.appendChild(locked);tr.appendChild(td);tr.dataset.adminPaymentActionAdded="1";return;}
+        
         const button=document.createElement("button");button.type="button";button.className="danger";button.textContent="CANCEL PAYMENT";
         button.style.cssText="font-size:11px;padding:7px 9px;white-space:nowrap";
         button.title=`Unique Payment ID: ${id}`;
