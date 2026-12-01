@@ -18722,23 +18722,31 @@ function mrpspBuildDues(){
   const perStudent=liableCount>0?Math.max(0,assetTotal-exemptionTotal)/liableCount:0;
   const requests=Object.entries(mrpspPaymentCache.requests||{}).map(([key,v])=>({key,...v}));
   const approvedPayments={};
-  const syncedRefundKeys = new Set();
   finance.filter(x=>x.source==="VERIFIED_MEMBER_PAYMENT" && x.status==="Approved").forEach(x=>{
     if(x.studentUid)approvedPayments[x.studentUid]=(approvedPayments[x.studentUid]||0)+(Number(x.amount)||0);
-    if(x.source==="STUDENT_REFUND_DUE_SETTLEMENT" && x.refundKey) syncedRefundKeys.add(x.refundKey);
   });
   // Include older verified requests if the linked finance entry predates studentUid tagging.
   requests.filter(x=>x.type==="PROJECT_PAYMENT_VERIFICATION"&&(x.status==="VERIFIED"||x.verified===true)).forEach(req=>{
     const linked=finance.find(x=>x.paymentRequestKey===req.key);
-    if(linked&&!linked.studentUid&&req.createdBy){
+    if(linked && linked.status==="Approved" && !linked.studentUid && req.createdBy){
       approvedPayments[req.createdBy]=(approvedPayments[req.createdBy]||0)+(Number(linked.amount||req.amount)||0);
     }
   });
+  // Only successfully CLOSED student refunds reduce the student's net payment credit.
+  const refundedTotals={};
+  mrpspGetStudentWiseRefunds(mrpspPaymentCache.refunds||{}).forEach(r=>{
+    if(r.status==="CLOSED" && r.studentUid){
+      refundedTotals[r.studentUid]=(refundedTotals[r.studentUid]||0)+(Number(r.amount)||0);
+    }
+  });
   const rows=students.map(st=>{
-    const paid=approvedPayments[st.uid]||0;
+    const paid=Number((approvedPayments[st.uid]||0).toFixed(2));
+    const refundedTotal=Number((refundedTotals[st.uid]||0).toFixed(2));
     const exempt=exemptSet.has(st.uid);
     const due=exempt?0:perStudent;
-    return {...st,exempt,due,paid,balance:Math.max(0,due-paid),overpaid:Math.max(0,paid-due)};
+    // Positive = outstanding due; negative = credit carried forward.
+    const balance=Number((due-paid+refundedTotal).toFixed(2));
+    return {...st,exempt,due,paid,grossPaid:paid,refundedTotal,balance,overpaid:Math.max(0,-balance)};
   });
   return {students,rows,assetTotal,exemptionTotal,exemptCount:exemptSet.size,liableCount,perStudent,exemptions,allExemptions,finance};
 }
@@ -18804,7 +18812,7 @@ function mrpspRenderStudentWise(model){
     ["Per-student due",mrpspMoney(model.perStudent)],
     ["Students liable",model.liableCount]
   ].map(x=>`<div class="pay-stat"><span class="pay-muted">${x[0]}</span><b>${x[1]}</b></div>`).join("");
-  host.innerHTML=`<table><thead><tr><th>Student</th><th>Calculated dues</th><th>Gross verified payments</th><th>Completed refunds</th><th>Carry Forward / Outstanding Due</th><th>Category</th></tr></thead><tbody>${model.rows.map(s=>`<tr><td><b>${mrpspSafe(mrpspName(s))}</b></td><td>${mrpspMoney(s.due)}</td><td>${mrpspMoney(s.grossPaid ?? s.paid)}</td><td>${mrpspMoney(s.refundedTotal || 0)}</td><td><b style="color:${s.balance<0?'#15803d':s.balance>0?'#b45309':'inherit'}">${s.balance<0?mrpspMoney(Math.abs(s.balance))+' credit':mrpspMoney(s.balance)+' due'}</b></td><td>${s.exempt?'<span class="pay-chip warn">FIXED FOR PERIOD</span>':'<span class="pay-chip ok">DYNAMIC SHARE</span>'}</td></tr>`).join("")||'<tr><td colspan="6">No student accounts found.</td></tr>'}</tbody></table>`;
+  host.innerHTML=`<table><thead><tr><th>Student</th><th>Calculated dues</th><th>Gross verified payments</th><th>Completed refunds</th><th>Carry Forward / Outstanding Due</th><th>Category</th>${isAdmin?'<th>Bill management</th>':''}</tr></thead><tbody>${model.rows.map(s=>`<tr><td><b>${mrpspSafe(mrpspName(s))}</b></td><td>${mrpspMoney(s.due)}</td><td>${mrpspMoney(s.grossPaid ?? s.paid)}</td><td>${mrpspMoney(s.refundedTotal || 0)}</td><td><b style="color:${s.balance<0?'#15803d':s.balance>0?'#b45309':'inherit'}">${s.balance<0?mrpspMoney(Math.abs(s.balance))+' credit':mrpspMoney(s.balance)+' due'}</b></td><td>${s.exempt?'<span class="pay-chip warn">FIXED FOR PERIOD</span>':'<span class="pay-chip ok">DYNAMIC SHARE</span>'}</td>${isAdmin?`<td><button type="button" class="secondary" style="font-size:11px;padding:7px 9px" onclick="window.mrpspOpenStudentStatement('${mrpspSafe(s.uid)}')">VIEW / DELETE BILLS</button></td>`:''}</tr>`).join("")||`<tr><td colspan="${isAdmin?7:6}">No student accounts found.</td></tr>`}</tbody></table>`;
 }
 
 window.mrpspOpenStudentStatement=function(uid){
@@ -18856,13 +18864,13 @@ window.mrpspRenderSelectedDues=function(){
   </div>`:`<p class="pay-muted" style="margin:16px 0">Paid receipts and payment history will appear here only after Admin verifies a payment.</p>`}
   <h4>Bill-wise Refund Status</h4>
   <p class="pay-muted">Each approved bill is tracked separately. Only completed (closed) refunds reduce the bill balance. Open refund requests are shown separately as in process.</p>
-  <div class="pay-table-wrap"><table><thead><tr><th>Bill No.</th><th>Bill Amount</th><th>Refunded Amount</th><th>Left Amount</th><th>Pending Refund</th><th>Refund Status</th></tr></thead><tbody>${bills.map(b=>{
+  <div class="pay-table-wrap"><table><thead><tr><th>Bill No.</th><th>Bill Amount</th><th>Refunded Amount</th><th>Left Amount</th><th>Pending Refund</th><th>Refund Status</th>${isAdmin?'<th>Admin action</th>':''}</tr></thead><tbody>${bills.map(b=>{
     const full=b.refundStatus.startsWith("FULL");
     const partial=b.refundStatus.startsWith("PARTIAL");
     const processing=b.refundStatus==="REFUND IN PROCESS";
     const chip=full?'<span class="pay-chip ok">FULL REFUNDED</span>':partial?'<span class="pay-chip warn">PARTIAL REFUNDED</span>':processing?'<span class="pay-chip warn">REFUND IN PROCESS</span>':'<span class="pay-chip">NOT REFUNDED</span>';
-    return `<tr><td><b>${mrpspSafe(b.billNo)}</b><br><small class="pay-muted">${mrpspDate(b.createdAt)}</small></td><td>${mrpspMoney(b.billAmount)}</td><td>${mrpspMoney(b.refundedAmount)}</td><td><b>${mrpspMoney(b.remainingAmount)}</b></td><td>${mrpspMoney(b.pendingRefundAmount)}</td><td>${chip}</td></tr>`;
-  }).join("")||'<tr><td colspan="6">No approved bills found.</td></tr>'}</tbody></table></div>
+    return `<tr><td><b>${mrpspSafe(b.billNo)}</b><br><small class="pay-muted">${mrpspDate(b.createdAt)}</small></td><td>${mrpspMoney(b.billAmount)}</td><td>${mrpspMoney(b.refundedAmount)}</td><td><b>${mrpspMoney(b.remainingAmount)}</b></td><td>${mrpspMoney(b.pendingRefundAmount)}</td><td>${chip}</td>${isAdmin?`<td>${b.dueSettlementPayment?'<span class="pay-chip">REFUND SETTLEMENT</span>':`<button type="button" class="danger" style="font-size:11px;padding:7px 9px" onclick="window.mrpspDeleteStudentBill('${mrpspSafe(uid)}','${mrpspSafe(b.key)}')">DELETE BILL</button>`}</td>`:''}</tr>`;
+  }).join("")||`<tr><td colspan="${isAdmin?7:6}">No approved bills found.</td></tr>`}</tbody></table></div>
   <h4 style="margin-top:20px">Verified payment history</h4><div class="pay-table-wrap"><table><thead><tr><th>Submitted</th><th>Amount</th><th>Purpose</th><th>Status</th><th>Admin note</th><th>Receipt</th></tr></thead><tbody>${payments.map(p=>`<tr><td>${mrpspDate(p.createdAt)}</td><td>${mrpspMoney(p.amount)}</td><td>${mrpspSafe(p.purpose||"—")}</td><td><span class="pay-chip ok">VERIFIED</span></td><td>${mrpspSafe(p.verificationNote||"—")}</td><td><button type="button" class="success" style="font-size:11px;padding:7px 9px" onclick="window.mrpspDownloadPaidReceipt('${p.key}')">DOWNLOAD PAID RECEIPT</button></td></tr>`).join("")||'<tr><td colspan="6">No Admin-approved payments yet.</td></tr>'}</tbody></table></div>
   <h4 style="margin-top:20px">Refund Bills & Transactions</h4>
   <div class="pay-table-wrap"><table><thead><tr><th>Refund Receipt</th><th>Bill No.</th><th>Refund Date</th><th>Refund Amount</th><th>Mode</th><th>Status</th><th>Receipt</th></tr></thead><tbody>${billRefunds.map(r=>{
@@ -18872,6 +18880,52 @@ window.mrpspRenderSelectedDues=function(){
     return `<tr><td><b>${mrpspSafe("MRPSP-REF-"+String(r.key).slice(-10).toUpperCase())}</b></td><td>${mrpspSafe(billNo)}</td><td>${mrpspDate(r.closedAt||r.createdAt)}</td><td>${mrpspMoney(r.amount)}</td><td>${mrpspSafe(mode)}</td><td><span class="pay-chip ${status==="REFUNDED"?"ok":status==="CANCELLED"?"bad":"warn"}">${status}</span></td><td>${status==="REFUNDED"?`<button type="button" class="success" onclick="window.mrpspDownloadRefundReceipt('${mrpspSafe(r.key)}')">DOWNLOAD REFUND BILL</button>`:"—"}</td></tr>`;
   }).join("")||'<tr><td colspan="7">No refund bills or refund transactions found.</td></tr>'}</tbody></table></div>
   <p class="pay-muted" style="margin-top:12px">Due calculation: active exemption members pay their Admin-entered fixed amount for the selected period. The remaining approved asset purchase cost is divided equally among all other payable members, including Project Head. Your current due is ${mrpspMoney(student.due)}. Any verified payment above the calculated dues appears as a negative balance (credit) and is automatically carried forward against future dues as new approved asset costs are added.</p>`;
+};
+
+// Permanently delete a bill and every database record linked to it. The affected student is emailed; no deletion notice is sent to other users.
+window.mrpspDeleteStudentBill=async function(studentUid,paymentRequestKey){
+  if(!isAdmin||!auth.currentUser)return alert("Administrator access required.");
+  const student=mrpspStudentUsers().find(x=>x.uid===studentUid);
+  const req=mrpspPaymentCache.requests?.[paymentRequestKey];
+  if(!student||!req)return alert("Student or payment bill was not found. Refresh the dashboard and try again.");
+  const financeEntries=Object.entries(mrpspPaymentCache.finance||{});
+  const linkedFinance=financeEntries.filter(([k,f])=>f && (f.paymentRequestKey===paymentRequestKey || f.paymentId===(req.paymentId||paymentRequestKey) || k===req.financeKey || k===req.creditEntryKey));
+  const billNo="MRPSP-RCPT-"+String(paymentRequestKey).slice(-10).toUpperCase();
+  const linkedRefunds=Object.entries(mrpspPaymentCache.refunds||{}).filter(([rk,r])=>r && r.studentUid===studentUid && (r.paymentKey===paymentRequestKey || r.billNo===billNo || r.paymentRequestKey===paymentRequestKey));
+  const refundKeys=new Set(linkedRefunds.map(([k])=>k));
+  const linkedRefundFinance=financeEntries.filter(([k,f])=>f && (refundKeys.has(f.refundKey) || linkedRefunds.some(([rk,r])=>r.financeEntryKey===k || r.financeKey===k)));
+  const amount=Number(req.amount)||Number(linkedFinance[0]?.[1]?.amount)||0;
+  const reason=prompt(`PERMANENT DELETE\nBill: ${billNo}\nStudent: ${mrpspName(student)}\nAmount: ${mrpspMoney(amount)}\n\nThis permanently removes the bill, its Project Funds credit, linked payment request and all linked refund records from the database.\n\nEnter the reason to include in the email to this student:`);
+  if(reason===null)return;
+  if(!reason.trim())return alert("A reason is required so the affected student can be informed.");
+  const confirmText=`Permanently delete ${billNo} (${mrpspMoney(amount)}) and ${linkedRefunds.length} linked refund record(s)?\n\nThis action cannot be undone. The affected student will receive an email.`;
+  if(!confirm(confirmText))return;
+  try{
+    // Remove every database record belonging to this bill. Do not leave a live fund credit behind.
+    await Promise.all([
+      remove(projectAwareRef(`eoffice_requests/${paymentRequestKey}`)),
+      ...linkedFinance.map(([key])=>remove(projectAwareRef(`finance/${key}`))),
+      ...linkedRefunds.map(([key])=>remove(projectAwareRef(`${MRPSP_MEMBER_PAYMENT_PATH}/refunds/${key}`))),
+      ...linkedRefundFinance.filter(([key])=>!linkedFinance.some(([fk])=>fk===key)).map(([key])=>remove(projectAwareRef(`finance/${key}`)))
+    ]);
+    const email=mrpspUserEmail(student)||student.email||"";
+    if(email){
+      const mailPayment={payerName:mrpspName(student),amount,purpose:`Deleted bill ${billNo}`,createdAt:Date.now(),transactionLast4:"—"};
+      await window.mrpspSendPaymentEmail(email,mrpspName(student),"PAYMENT BILL DELETED",mailPayment,
+        `Your payment bill has been permanently deleted from the MRPSP database by an administrator.\nBill number: ${billNo}\nAmount: ${mrpspMoney(amount)}\nReason: ${reason.trim()}\n\nThe bill, linked payment credit and linked refund records have been removed. If you believe this was done in error, please contact the project administrator.`);
+    }else{
+      alert("Bill deleted, but no student email address is available. The student could not be notified by email.");
+    }
+    alert(`Bill ${billNo} has been permanently deleted from the database.${email?" An email notification was submitted for "+email:""}`);
+    await window.mrpspLoadMemberPaymentDashboard("studentwise");
+    if(document.getElementById("paymentMode-dues") && !document.getElementById("paymentMode-dues").classList.contains("hidden")){
+      await window.mrpspLoadMemberPaymentDashboard("dues");
+      window.mrpspOpenStudentStatement(studentUid);
+    }
+  }catch(err){
+    console.error("Permanent bill deletion failed",err);
+    alert("Bill deletion may be incomplete. Refresh and inspect the payment request, Project Funds ledger and linked refunds before retrying. Error: "+(err?.message||err));
+  }
 };
 
 window.mrpspDownloadStudentReceipt=function(){
