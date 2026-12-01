@@ -18879,7 +18879,7 @@ window.mrpspRenderSelectedDues=function(){
     const mode=r.mode==="DUE_CLEAR"?"Adjusted against dues":r.mode==="CREDIT_TO_ACCOUNT"?"Credit to account":"Awaiting student choice";
     return `<tr><td><b>${mrpspSafe("MRPSP-REF-"+String(r.key).slice(-10).toUpperCase())}</b></td><td>${mrpspSafe(billNo)}</td><td>${mrpspDate(r.closedAt||r.createdAt)}</td><td>${mrpspMoney(r.amount)}</td><td>${mrpspSafe(mode)}</td><td><span class="pay-chip ${status==="REFUNDED"?"ok":status==="CANCELLED"?"bad":"warn"}">${status}</span></td><td>${status==="REFUNDED"?`<button type="button" class="success" onclick="window.mrpspDownloadRefundReceipt('${mrpspSafe(r.key)}')">DOWNLOAD REFUND BILL</button>`:"—"}</td></tr>`;
   }).join("")||'<tr><td colspan="7">No refund bills or refund transactions found.</td></tr>'}</tbody></table></div>
-  <p class="pay-muted" style="margin-top:12px">Due calculation: active exemption members pay their Admin-entered fixed amount for the selected period. The remaining approved asset purchase cost is divided equally among all other payable members, including Project Head. Your current due is ${mrpspMoney(student.due)}. Any verified payment above the calculated dues appears as a negative balance (credit) and is automatically carried forward against future dues as new approved asset costs are added.</p>`;
+  <p class="pay-muted" style="margin-top:12px">Net payment = Admin-approved payments − CLOSED refunds. Carry-forward = Calculated dues − Net payment. Active and cancelled refunds do not affect the balance. Due calculation: active exemption members pay their Admin-entered fixed amount for the selected period. The remaining approved asset purchase cost is divided equally among all other payable members, including Project Head. Your current due is ${mrpspMoney(student.due)}. Any verified payment above the calculated dues appears as a negative balance (credit) and is automatically carried forward against future dues as new approved asset costs are added.</p>`;
 };
 
 // Permanently delete a bill and every database record linked to it. The affected student is emailed; no deletion notice is sent to other users.
@@ -18888,43 +18888,61 @@ window.mrpspDeleteStudentBill=async function(studentUid,paymentRequestKey){
   const student=mrpspStudentUsers().find(x=>x.uid===studentUid);
   const req=mrpspPaymentCache.requests?.[paymentRequestKey];
   if(!student||!req)return alert("Student or payment bill was not found. Refresh the dashboard and try again.");
+
   const financeEntries=Object.entries(mrpspPaymentCache.finance||{});
-  const linkedFinance=financeEntries.filter(([k,f])=>f && (f.paymentRequestKey===paymentRequestKey || f.paymentId===(req.paymentId||paymentRequestKey) || k===req.financeKey || k===req.creditEntryKey));
+  const linkedPaymentId=req.paymentId||paymentRequestKey;
   const billNo="MRPSP-RCPT-"+String(paymentRequestKey).slice(-10).toUpperCase();
-  const linkedRefunds=Object.entries(mrpspPaymentCache.refunds||{}).filter(([rk,r])=>r && r.studentUid===studentUid && (r.paymentKey===paymentRequestKey || r.billNo===billNo || r.paymentRequestKey===paymentRequestKey));
+  const linkedRefunds=Object.entries(mrpspPaymentCache.refunds||{}).filter(([rk,r])=>r &&
+    (r.studentUid===studentUid || r.createdBy===studentUid) &&
+    (r.paymentKey===paymentRequestKey || r.paymentRequestKey===paymentRequestKey ||
+     r.paymentId===linkedPaymentId || r.billNo===billNo || r.billNumber===billNo));
   const refundKeys=new Set(linkedRefunds.map(([k])=>k));
-  const linkedRefundFinance=financeEntries.filter(([k,f])=>f && (refundKeys.has(f.refundKey) || linkedRefunds.some(([rk,r])=>r.financeEntryKey===k || r.financeKey===k)));
-  const amount=Number(req.amount)||Number(linkedFinance[0]?.[1]?.amount)||0;
-  const reason=prompt(`PERMANENT DELETE\nBill: ${billNo}\nStudent: ${mrpspName(student)}\nAmount: ${mrpspMoney(amount)}\n\nThis permanently removes the bill, its Project Funds credit, linked payment request and all linked refund records from the database.\n\nEnter the reason to include in the email to this student:`);
+  const linkedFinance=financeEntries.filter(([k,f])=>{
+    if(!f)return false;
+    const directPaymentLink=f.paymentRequestKey===paymentRequestKey ||
+      f.paymentId===linkedPaymentId || k===req.financeKey || k===req.creditEntryKey;
+    const refundLink=refundKeys.has(f.refundKey) || f.refundKey && refundKeys.has(String(f.refundKey)) ||
+      linkedRefunds.some(([rk,r])=>r.financeEntryKey===k || r.financeKey===k || r.ledgerKey===k);
+    return directPaymentLink || refundLink;
+  });
+  const amount=Number(req.amount)||Number(linkedFinance.find(([,f])=>f.source==="VERIFIED_MEMBER_PAYMENT")?.[1]?.amount)||0;
+  const reason=prompt(`PERMANENTLY DELETE BILL AND ALL LINKED RECORDS\nBill: ${billNo}\nStudent: ${mrpspName(student)}\nAmount: ${mrpspMoney(amount)}\n\nThis removes the payment bill/request, approved payment credit from Project Funds / Master Balance Sheet, all linked refund records and refund ledger entries. Deleted entries will disappear from payment lists and balance-sheet totals.\n\nEnter the reason to email only the affected student:`);
   if(reason===null)return;
-  if(!reason.trim())return alert("A reason is required so the affected student can be informed.");
-  const confirmText=`Permanently delete ${billNo} (${mrpspMoney(amount)}) and ${linkedRefunds.length} linked refund record(s)?\n\nThis action cannot be undone. The affected student will receive an email.`;
-  if(!confirm(confirmText))return;
+  if(!reason.trim())return alert("A deletion reason is mandatory.");
+  if(!confirm(`FINAL CONFIRMATION\nPermanently delete ${billNo}, its payment credit and ${linkedRefunds.length} linked refund record(s)?\n\nAll matching entries will be removed from lists and balance-sheet totals. This cannot be undone.`))return;
+
   try{
-    // Remove every database record belonging to this bill. Do not leave a live fund credit behind.
-    await Promise.all([
-      remove(projectAwareRef(`eoffice_requests/${paymentRequestKey}`)),
+    // Requests are read from the root eoffice_requests node, so delete from that exact node.
+    // Finance is the Project Funds / Master Balance Sheet ledger; remove every matched entry.
+    const deletions=[
+      remove(ref(db,`eoffice_requests/${paymentRequestKey}`)),
       ...linkedFinance.map(([key])=>remove(projectAwareRef(`finance/${key}`))),
-      ...linkedRefunds.map(([key])=>remove(projectAwareRef(`${MRPSP_MEMBER_PAYMENT_PATH}/refunds/${key}`))),
-      ...linkedRefundFinance.filter(([key])=>!linkedFinance.some(([fk])=>fk===key)).map(([key])=>remove(projectAwareRef(`finance/${key}`)))
-    ]);
+      ...linkedRefunds.map(([key])=>remove(projectAwareRef(`${MRPSP_MEMBER_PAYMENT_PATH}/refunds/${key}`)))
+    ];
+    await Promise.all(deletions);
+
+    // Notify only the affected student after database deletion has succeeded.
     const email=mrpspUserEmail(student)||student.email||"";
+    let emailSubmitted=false;
     if(email){
       const mailPayment={payerName:mrpspName(student),amount,purpose:`Deleted bill ${billNo}`,createdAt:Date.now(),transactionLast4:"—"};
-      await window.mrpspSendPaymentEmail(email,mrpspName(student),"PAYMENT BILL DELETED",mailPayment,
-        `Your payment bill has been permanently deleted from the MRPSP database by an administrator.\nBill number: ${billNo}\nAmount: ${mrpspMoney(amount)}\nReason: ${reason.trim()}\n\nThe bill, linked payment credit and linked refund records have been removed. If you believe this was done in error, please contact the project administrator.`);
-    }else{
-      alert("Bill deleted, but no student email address is available. The student could not be notified by email.");
+      try{
+        await window.mrpspSendPaymentEmail(email,mrpspName(student),"PAYMENT BILL DELETED",mailPayment,
+          `Your MRPSP payment bill and every linked financial record have been permanently deleted by an administrator.\nBill number: ${billNo}\nAmount: ${mrpspMoney(amount)}\nReason: ${reason.trim()}\n\nThe associated payment credit, refund records and balance-sheet ledger entries have also been removed. If you believe this action was made in error, contact the project administrator.`);
+        emailSubmitted=true;
+      }catch(mailErr){console.warn("Bill deletion email submission failed",mailErr);}
     }
-    alert(`Bill ${billNo} has been permanently deleted from the database.${email?" An email notification was submitted for "+email:""}`);
+    alert(`Bill ${billNo} and ${linkedFinance.length} linked balance-sheet/ledger entry(ies), plus ${linkedRefunds.length} refund record(s), have been deleted.${emailSubmitted?" Email notification submitted only to the affected student.":email?" Email submission failed; please notify the student manually.":" No student email address was available."}`);
     await window.mrpspLoadMemberPaymentDashboard("studentwise");
     if(document.getElementById("paymentMode-dues") && !document.getElementById("paymentMode-dues").classList.contains("hidden")){
       await window.mrpspLoadMemberPaymentDashboard("dues");
       window.mrpspOpenStudentStatement(studentUid);
     }
+    await window.mrpspLoadCancelablePaymentCredits?.();
+    await window.mrpspLoadPaymentReviewQueue?.();
   }catch(err){
     console.error("Permanent bill deletion failed",err);
-    alert("Bill deletion may be incomplete. Refresh and inspect the payment request, Project Funds ledger and linked refunds before retrying. Error: "+(err?.message||err));
+    alert("Deletion did not complete successfully. Refresh and inspect the bill request, Project Funds / Master Balance Sheet and linked refund records before retrying. Error: "+(err?.message||err));
   }
 };
 
@@ -20417,18 +20435,28 @@ window.mrpspDownloadPaidReceipt=function(requestKey){
     const rows=model.rows.map(st=>{
       const fixed=byStudent.get(st.uid);
       const due=fixed?Math.max(0,Number(fixed.amount)||0):perStudent;
-      const paid=Number(st.paid)||0;
+      // Gross paid comes from approved bills. Only CLOSED refunds reduce it.
+      // Active/open and cancelled refund cases do not affect the account balance.
+      const grossPaid=Number((Number(st.grossPaid ?? st.paid)||0).toFixed(2));
+      const completedRefunds=Number((Number(st.refundedTotal)||0).toFixed(2));
+      const netPaid=Number((grossPaid-completedRefunds).toFixed(2));
+      // Required accounting: Net Payment = Admin-approved Payment - CLOSED Refund.
+      // Carry Forward = Calculated Dues - Net Payment.
+      // Negative balance means credit carried forward; positive means amount still due.
+      const balance=Number((due-netPaid).toFixed(2));
       return {
         ...st,
         exempt:!!fixed,
         exemptionPeriod:fixed||null,
         due,
         dueType:fixed?"FIXED_PERIOD":"DYNAMIC",
-        paid,
-        // Keep a signed balance: negative means a credit carried forward to future dues.
-        balance:due-paid,
-        overpaid:Math.max(0,paid-due),
-        creditCarryForward:Math.max(0,paid-due)
+        paid:grossPaid,
+        grossPaid,
+        refundedTotal:completedRefunds,
+        netPaid,
+        balance,
+        overpaid:Math.max(0,-balance),
+        creditCarryForward:Math.max(0,-balance)
       };
     });
     return {
