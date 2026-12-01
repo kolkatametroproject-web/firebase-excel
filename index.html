@@ -18722,12 +18722,22 @@ function mrpspBuildDues(){
   const perStudent=liableCount>0?Math.max(0,assetTotal-exemptionTotal)/liableCount:0;
   const requests=Object.entries(mrpspPaymentCache.requests||{}).map(([key,v])=>({key,...v}));
   const approvedPayments={};
+  const requestByKey=new Map(requests.map(req=>[req.key,req]));
+  // Payment-tab calculation follows Student Pay rows. If an Admin deletes a row from
+  // Student Pay, its linked finance ledger entry remains untouched but is excluded
+  // from this tab's displayed paid/net/balance calculation.
   finance.filter(x=>x.source==="VERIFIED_MEMBER_PAYMENT" && x.status==="Approved").forEach(x=>{
+    const linkedRequestKey=x.paymentRequestKey||x.requestKey||"";
+    if(linkedRequestKey && !requestByKey.has(linkedRequestKey))return;
+    if(linkedRequestKey){
+      const req=requestByKey.get(linkedRequestKey);
+      if(!(req?.type==="PROJECT_PAYMENT_VERIFICATION" && (req.status==="VERIFIED"||req.verified===true)))return;
+    }
     if(x.studentUid)approvedPayments[x.studentUid]=(approvedPayments[x.studentUid]||0)+(Number(x.amount)||0);
   });
   // Include older verified requests if the linked finance entry predates studentUid tagging.
   requests.filter(x=>x.type==="PROJECT_PAYMENT_VERIFICATION"&&(x.status==="VERIFIED"||x.verified===true)).forEach(req=>{
-    const linked=finance.find(x=>x.paymentRequestKey===req.key);
+    const linked=finance.find(x=>(x.paymentRequestKey===req.key||x.requestKey===req.key));
     if(linked && linked.status==="Approved" && !linked.studentUid && req.createdBy){
       approvedPayments[req.createdBy]=(approvedPayments[req.createdBy]||0)+(Number(linked.amount||req.amount)||0);
     }
@@ -18887,62 +18897,29 @@ window.mrpspDeleteStudentBill=async function(studentUid,paymentRequestKey){
   if(!isAdmin||!auth.currentUser)return alert("Administrator access required.");
   const student=mrpspStudentUsers().find(x=>x.uid===studentUid);
   const req=mrpspPaymentCache.requests?.[paymentRequestKey];
-  if(!student||!req)return alert("Student or payment bill was not found. Refresh the dashboard and try again.");
+  if(!student||!req)return alert("Student or Student Pay row was not found. Refresh the dashboard and try again.");
 
-  const financeEntries=Object.entries(mrpspPaymentCache.finance||{});
-  const linkedPaymentId=req.paymentId||paymentRequestKey;
   const billNo="MRPSP-RCPT-"+String(paymentRequestKey).slice(-10).toUpperCase();
-  const linkedRefunds=Object.entries(mrpspPaymentCache.refunds||{}).filter(([rk,r])=>r &&
-    (r.studentUid===studentUid || r.createdBy===studentUid) &&
-    (r.paymentKey===paymentRequestKey || r.paymentRequestKey===paymentRequestKey ||
-     r.paymentId===linkedPaymentId || r.billNo===billNo || r.billNumber===billNo));
-  const refundKeys=new Set(linkedRefunds.map(([k])=>k));
-  const linkedFinance=financeEntries.filter(([k,f])=>{
-    if(!f)return false;
-    const directPaymentLink=f.paymentRequestKey===paymentRequestKey ||
-      f.paymentId===linkedPaymentId || k===req.financeKey || k===req.creditEntryKey;
-    const refundLink=refundKeys.has(f.refundKey) || f.refundKey && refundKeys.has(String(f.refundKey)) ||
-      linkedRefunds.some(([rk,r])=>r.financeEntryKey===k || r.financeKey===k || r.ledgerKey===k);
-    return directPaymentLink || refundLink;
-  });
-  const amount=Number(req.amount)||Number(linkedFinance.find(([,f])=>f.source==="VERIFIED_MEMBER_PAYMENT")?.[1]?.amount)||0;
-  const reason=prompt(`PERMANENTLY DELETE BILL AND ALL LINKED RECORDS\nBill: ${billNo}\nStudent: ${mrpspName(student)}\nAmount: ${mrpspMoney(amount)}\n\nThis removes the payment bill/request, approved payment credit from Project Funds / Master Balance Sheet, all linked refund records and refund ledger entries. Deleted entries will disappear from payment lists and balance-sheet totals.\n\nEnter the reason to email only the affected student:`);
-  if(reason===null)return;
-  if(!reason.trim())return alert("A deletion reason is mandatory.");
-  if(!confirm(`FINAL CONFIRMATION\nPermanently delete ${billNo}, its payment credit and ${linkedRefunds.length} linked refund record(s)?\n\nAll matching entries will be removed from lists and balance-sheet totals. This cannot be undone.`))return;
+  const amount=Number(req.amount)||0;
+  if(!confirm(`DELETE ONLY THIS STUDENT PAY ROW?\nBill: ${billNo}\nStudent: ${mrpspName(student)}\nAmount: ${mrpspMoney(amount)}\n\nOnly the selected Student Pay row will be deleted. Project Funds / Master Balance Sheet ledger entries and refund records will NOT be changed.`))return;
 
   try{
-    // Requests are read from the root eoffice_requests node, so delete from that exact node.
-    // Finance is the Project Funds / Master Balance Sheet ledger; remove every matched entry.
-    const deletions=[
-      remove(ref(db,`eoffice_requests/${paymentRequestKey}`)),
-      ...linkedFinance.map(([key])=>remove(projectAwareRef(`finance/${key}`))),
-      ...linkedRefunds.map(([key])=>remove(projectAwareRef(`${MRPSP_MEMBER_PAYMENT_PATH}/refunds/${key}`)))
-    ];
-    await Promise.all(deletions);
+    // Delete only the Student Pay request row. Never write to finance, refunds,
+    // Project Funds, or Master Balance Sheet from this action.
+    await remove(ref(db,`eoffice_requests/${paymentRequestKey}`));
 
-    // Notify only the affected student after database deletion has succeeded.
-    const email=mrpspUserEmail(student)||student.email||"";
-    let emailSubmitted=false;
-    if(email){
-      const mailPayment={payerName:mrpspName(student),amount,purpose:`Deleted bill ${billNo}`,createdAt:Date.now(),transactionLast4:"—"};
-      try{
-        await window.mrpspSendPaymentEmail(email,mrpspName(student),"PAYMENT BILL DELETED",mailPayment,
-          `Your MRPSP payment bill and every linked financial record have been permanently deleted by an administrator.\nBill number: ${billNo}\nAmount: ${mrpspMoney(amount)}\nReason: ${reason.trim()}\n\nThe associated payment credit, refund records and balance-sheet ledger entries have also been removed. If you believe this action was made in error, contact the project administrator.`);
-        emailSubmitted=true;
-      }catch(mailErr){console.warn("Bill deletion email submission failed",mailErr);}
-    }
-    alert(`Bill ${billNo} and ${linkedFinance.length} linked balance-sheet/ledger entry(ies), plus ${linkedRefunds.length} refund record(s), have been deleted.${emailSubmitted?" Email notification submitted only to the affected student.":email?" Email submission failed; please notify the student manually.":" No student email address was available."}`);
+    // Refresh the payment-tab data. The ledger remains intact; mrpspBuildDues()
+    // excludes ledger credits whose linked Student Pay request row no longer exists.
     await window.mrpspLoadMemberPaymentDashboard("studentwise");
     if(document.getElementById("paymentMode-dues") && !document.getElementById("paymentMode-dues").classList.contains("hidden")){
       await window.mrpspLoadMemberPaymentDashboard("dues");
       window.mrpspOpenStudentStatement(studentUid);
     }
-    await window.mrpspLoadCancelablePaymentCredits?.();
     await window.mrpspLoadPaymentReviewQueue?.();
+    alert(`Student Pay row ${billNo} deleted. The Master Balance Sheet / Project Funds ledger and all refund records were left unchanged. Payment-tab totals have been recalculated.`);
   }catch(err){
-    console.error("Permanent bill deletion failed",err);
-    alert("Deletion did not complete successfully. Refresh and inspect the bill request, Project Funds / Master Balance Sheet and linked refund records before retrying. Error: "+(err?.message||err));
+    console.error("Student Pay row deletion failed",err);
+    alert("Student Pay row could not be deleted. The Master Balance Sheet / Project Funds ledger and refund records were not changed. Error: "+(err?.message||err));
   }
 };
 
