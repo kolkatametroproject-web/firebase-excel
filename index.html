@@ -20042,9 +20042,27 @@ window.mrpspLoadPaymentReviewQueue = async function(){
         const student=model.rows.find(st=>st.uid===x.studentUid);
         if(student)student.paid += Number(x.amount)||0;
       });
+    // A Credit-to-Account refund changes the student's carried-forward credit
+    // only after the refund workflow is fully CLOSED. Open/active and cancelled
+    // refund cases must never affect the dues or carry-forward calculation.
+    const closedAccountRefunds = {};
+    Object.values(mrpspPaymentCache.refunds || {}).forEach(r=>{
+      if(!r || r.workflowType!=="STUDENT_WISE_REFUND" ||
+         r.mode!=="CREDIT_TO_ACCOUNT" || r.status!=="CLOSED" || !r.studentUid) return;
+      closedAccountRefunds[r.studentUid] =
+        (closedAccountRefunds[r.studentUid] || 0) + (Number(r.amount) || 0);
+    });
+
     model.rows.forEach(st=>{
-      st.balance=Math.max(0,st.due-st.paid);
-      st.overpaid=Math.max(0,st.paid-st.due);
+      const returnedToStudent = Number((closedAccountRefunds[st.uid] || 0).toFixed(2));
+      // Refunds paid back to the student reduce the net amount retained as payment.
+      // DUE_CLEAR refunds are deliberately excluded because they are adjusted
+      // against dues and are already represented as settlement payments above.
+      st.paid = Math.max(0, Number((st.paid - returnedToStudent).toFixed(2)));
+      st.refundedToAccount = returnedToStudent;
+      // Keep a signed balance: negative means credit carried forward.
+      st.balance = Number((st.due - st.paid).toFixed(2));
+      st.overpaid = Math.max(0, Number((st.paid - st.due).toFixed(2)));
     });
     return model;
   };
