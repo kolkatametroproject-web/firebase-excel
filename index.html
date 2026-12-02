@@ -18889,9 +18889,9 @@ window.mrpspRenderSelectedDues=function(){
     const partial=b.refundStatus.startsWith("PARTIAL");
     const processing=b.refundStatus==="REFUND IN PROCESS";
     const chip=full?'<span class="pay-chip ok">FULL REFUNDED</span>':partial?'<span class="pay-chip warn">PARTIAL REFUNDED</span>':processing?'<span class="pay-chip warn">REFUND IN PROCESS</span>':'<span class="pay-chip">NOT REFUNDED</span>';
-    return `<tr><td><b>${mrpspSafe(b.billNo)}</b><br><small class="pay-muted">${mrpspDate(b.createdAt)}</small></td><td>${mrpspMoney(b.billAmount)}</td><td>${mrpspMoney(b.refundedAmount)}</td><td><b>${mrpspMoney(b.remainingAmount)}</b></td><td>${mrpspMoney(b.pendingRefundAmount)}</td><td>${chip}</td>${isAdmin?`<td>${b.dueSettlementPayment?'<span class="pay-chip">REFUND SETTLEMENT</span>':`<button type="button" class="danger" style="font-size:11px;padding:7px 9px" onclick="window.mrpspDeleteStudentBill('${mrpspSafe(uid)}','${mrpspSafe(b.key)}')">DELETE BILL</button>`}</td>`:''}</tr>`;
+    return `<tr><td><b>${mrpspSafe(b.billNo)}</b><br><small class="pay-muted">${mrpspDate(b.createdAt)}</small></td><td>${mrpspMoney(b.billAmount)}</td><td>${mrpspMoney(b.refundedAmount)}</td><td><b>${mrpspMoney(b.remainingAmount)}</b></td><td>${mrpspMoney(b.pendingRefundAmount)}</td><td>${chip}</td>${isAdmin?`<td>${b.dueSettlementPayment?`<span class="pay-chip">REFUND SETTLEMENT</span><br><button type="button" class="danger" style="font-size:11px;padding:7px 9px;margin-top:6px" onclick="window.mrpspCancelDueSettlement('${mrpspSafe(b.refundKey)}')">CANCEL SETTLEMENT</button>`:`<button type="button" class="danger" style="font-size:11px;padding:7px 9px" onclick="window.mrpspDeleteStudentBill('${mrpspSafe(uid)}','${mrpspSafe(b.key)}')">DELETE BILL</button>`}</td>`:''}</tr>`;
   }).join("")||`<tr><td colspan="${isAdmin?7:6}">No approved bills found.</td></tr>`}</tbody></table></div>
-  <h4 style="margin-top:20px">Verified payment history</h4><div class="pay-table-wrap"><table><thead><tr><th>Submitted</th><th>Amount</th><th>Purpose</th><th>Status</th><th>Admin note</th><th>Receipt</th></tr></thead><tbody>${payments.map(p=>`<tr><td>${mrpspDate(p.createdAt)}</td><td>${mrpspMoney(p.amount)}</td><td>${mrpspSafe(p.purpose||"—")}</td><td><span class="pay-chip ok">VERIFIED</span></td><td>${mrpspSafe(p.verificationNote||"—")}</td><td><button type="button" class="success" style="font-size:11px;padding:7px 9px" onclick="window.mrpspDownloadPaidReceipt('${p.key}')">DOWNLOAD PAID RECEIPT</button></td></tr>`).join("")||'<tr><td colspan="6">No Admin-approved payments yet.</td></tr>'}</tbody></table></div>
+  <h4 style="margin-top:20px">Verified payment history</h4><div class="pay-table-wrap"><table><thead><tr><th>Submitted</th><th>Amount</th><th>Purpose</th><th>Status</th><th>Admin note</th><th>Receipt</th></tr></thead><tbody>${payments.map(p=>`<tr><td>${mrpspDate(p.createdAt)}</td><td>${mrpspMoney(p.amount)}</td><td>${mrpspSafe(p.purpose||"—")}</td><td><span class="pay-chip ok">VERIFIED</span></td><td>${mrpspSafe(p.verificationNote||"—")}</td><td><button type="button" class="success" style="font-size:11px;padding:7px 9px" onclick="window.mrpspDownloadPaidReceipt('${p.key}')">DOWNLOAD PAID RECEIPT</button>${isAdmin&&p.dueSettlementPayment?`<br><button type="button" class="danger" style="font-size:11px;padding:7px 9px;margin-top:6px" onclick="window.mrpspCancelDueSettlement('${mrpspSafe(p.refundKey)}')">CANCEL</button>`:""}</td></tr>`).join("")||'<tr><td colspan="6">No Admin-approved payments yet.</td></tr>'}</tbody></table></div>
   <h4 style="margin-top:20px">Refund Bills & Transactions</h4>
   <div class="pay-table-wrap"><table><thead><tr><th>Refund Receipt</th><th>Bill No.</th><th>Refund Date</th><th>Refund Amount</th><th>Mode</th><th>Status</th><th>Receipt</th></tr></thead><tbody>${billRefunds.map(r=>{
     const billNo=r.billNo||"LEGACY / NOT LINKED";
@@ -19292,6 +19292,45 @@ window.mrpspAdminMarkStudentRefund = async function(){
     console.error("Failed to mark bill-wise refund",e);
     alert("Could not mark refund: "+(e?.message||e));
   }
+};
+
+// Admin cancellation for a completed Due Clear settlement. Cancels the linked fund debit too.
+window.mrpspCancelDueSettlement = async function(refundKey){
+  if(!isAdmin || !auth.currentUser) return alert("Administrator access required.");
+  if(!refundKey) return alert("Due-settlement reference is missing.");
+  const refundRef=projectAwareRef(`${MRPSP_MEMBER_PAYMENT_PATH}/refunds/${refundKey}`);
+  try{
+    const refundSnap=await get(refundRef);
+    if(!refundSnap.exists()) return alert("Due-settlement record not found.");
+    const r=refundSnap.val();
+    if(r.mode!=="DUE_CLEAR" || r.status!=="CLOSED" || r.nonRefundableAdjustment!==true) return alert("Only an active completed Due Clear adjustment can be cancelled.");
+    const reason=prompt(`Cancel Due Clear settlement of ${mrpspMoney(r.amount)} for ${r.studentName||"this student"}?\n\nThis removes its verified-payment credit and restores the linked Project Funds debit. Enter a reason:`);
+    if(reason===null) return;
+    if(!reason.trim()) return alert("Cancellation reason is required.");
+    const now=Date.now(), financeKey=r.financeEntryKey||"";
+    const financeRef=financeKey?projectAwareRef(`finance/${financeKey}`):null;
+    let financeWasApproved=false;
+    if(financeRef){
+      const fs=await get(financeRef);
+      if(fs.exists()){
+        const f=fs.val();
+        if(f.source!=="STUDENT_REFUND_DUE_SETTLEMENT") return alert("Linked fund entry is not a recognised Due Clear debit. No changes were made.");
+        if(f.status==="Approved"){
+          await update(financeRef,{status:"Cancelled",cancelledAt:now,cancelledBy:auth.currentUser.email||auth.currentUser.uid,cancellationReason:reason.trim(),originalStatus:"Approved"});
+          financeWasApproved=true;
+        }else if(f.status!=="Cancelled") return alert(`Linked fund entry has status ${f.status||"UNKNOWN"}. No changes were made.`);
+      }
+    }
+    try{
+      await update(refundRef,{status:"CANCELLED",cancelledAt:now,cancelledBy:auth.currentUser.email||auth.currentUser.uid,cancellationReason:reason.trim(),settlementCancelled:true,settlementCancelledAt:now,settlementCancelledBy:auth.currentUser.email||auth.currentUser.uid});
+    }catch(writeErr){
+      if(financeWasApproved && financeRef){try{await update(financeRef,{status:"Approved",cancelledAt:null,cancelledBy:null,cancellationReason:null,originalStatus:null});}catch(rollbackErr){console.error("Due settlement cancellation rollback failed",rollbackErr);}}
+      throw writeErr;
+    }
+    alert("Due settlement cancelled. The verified-payment credit is removed and the linked Project Funds debit is cancelled.");
+    await window.mrpspLoadMemberPaymentDashboard("dues");
+    await window.mrpspLoadMemberPaymentDashboard("refund");
+  }catch(e){console.error("Due settlement cancellation failed",e);alert("Could not cancel due settlement: "+(e?.message||e));}
 };
 
 window.mrpspAdminCancelStudentRefund = async function(refundKey){
@@ -20102,7 +20141,8 @@ window.mrpspLoadPaymentReviewQueue = async function(){
       closedRefunds[r.studentUid]=(closedRefunds[r.studentUid]||0)+(Number(r.amount)||0);
     });
     model.rows.forEach(st=>{
-      const billPayments=mrpspBillApprovedPayments(st.uid).filter(p=>!p.dueSettlementPayment);
+      // Include completed due-settlement adjustments as verified payments in gross.
+      const billPayments=mrpspBillApprovedPayments(st.uid);
       const billListGross=billPayments.reduce((sum,p)=>sum+(Number(p.amount)||0),0);
       const grossPaid=Number((billListGross+(legacyPaidByStudent[st.uid]||0)).toFixed(2));
       st.paid=grossPaid;
