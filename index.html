@@ -848,6 +848,14 @@ tr:hover { background: #fcfcfd; }
   .mrpsp-universal-modal-close{width:42px;height:42px;min-width:42px}
 }
 </style>
+<style id="mrpsp-refund-list-polish">
+.mrpsp-refund-heading{display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap;margin:8px 0 14px;padding:16px 18px;border:1px solid #dbe5f1;border-radius:14px;background:linear-gradient(135deg,#f8fbff,#fff);box-shadow:0 5px 18px rgba(15,23,42,.045)}
+.mrpsp-refund-heading h4{color:#102a43;font-size:17px;font-weight:850}
+.mrpsp-refund-count{display:inline-flex;align-items:center;padding:7px 11px;border-radius:999px;background:#eaf2ff;color:#1d4ed8;font-size:10px;font-weight:850;letter-spacing:.55px}
+#mrpspRefundStudentList .pay-panel{border:1px solid #dbe5f1!important;border-radius:14px!important;background:linear-gradient(180deg,#fff,#fbfdff)!important;box-shadow:0 5px 18px rgba(15,23,42,.055)!important;transition:transform .18s ease,box-shadow .18s ease}
+#mrpspRefundStudentList .pay-panel:hover{transform:translateY(-2px);box-shadow:0 10px 24px rgba(15,23,42,.09)!important}
+@media(max-width:620px){.mrpsp-refund-heading{align-items:flex-start;flex-direction:column}.mrpsp-refund-count{align-self:flex-start}}
+</style>
 
 <style id="wf-admin-review-polished-overrides">
 /* Admin review workspace: keep the existing review modal untouched. */
@@ -18745,7 +18753,7 @@ function mrpspBuildDues(){
   // Only successfully CLOSED student refunds reduce the student's net payment credit.
   const refundedTotals={};
   mrpspGetStudentWiseRefunds(mrpspPaymentCache.refunds||{}).forEach(r=>{
-    if(r.status==="CLOSED" && r.studentUid){
+    if(r.status==="CLOSED" && r.mode!=="DUE_CLEAR" && r.nonRefundableAdjustment!==true && r.studentUid){
       refundedTotals[r.studentUid]=(refundedTotals[r.studentUid]||0)+(Number(r.amount)||0);
     }
   });
@@ -18840,11 +18848,13 @@ window.mrpspRenderSelectedDues=function(){
   if(!student){host.innerHTML='<p class="pay-muted">No student statement is available.</p>';return;}
   // Only Admin-verified payments are displayed as payment history or made eligible for receipts.
   // Pending, rejected, unverified and legacy unapproved requests are deliberately excluded.
-  const payments=Object.entries(mrpspPaymentCache.requests||{}).map(([key,v])=>({key,...v}))
-    .filter(p=>(p.createdBy===uid||p.studentUid===uid) && p.type==="PROJECT_PAYMENT_VERIFICATION" && p.status==="VERIFIED" && p.verified===true)
-    .sort((a,b)=>(b.verifiedAt||b.createdAt||0)-(a.verifiedAt||a.createdAt||0));
+  const payments=[
+    ...Object.entries(mrpspPaymentCache.requests||{}).map(([key,v])=>({key,...v}))
+      .filter(p=>(p.createdBy===uid||p.studentUid===uid) && p.type==="PROJECT_PAYMENT_VERIFICATION" && p.status==="VERIFIED" && p.verified===true),
+    ...mrpspGetStudentDueSettlementPayments(uid)
+  ].sort((a,b)=>(b.verifiedAt||b.createdAt||0)-(a.verifiedAt||a.createdAt||0));
   // Show each approved bill with its cumulative bill-linked refunds. Cancelled refund cases are excluded.
-  const billRefunds=Object.entries(mrpspPaymentCache.refunds||{}).map(([key,r])=>({key,...r})).filter(r=>r && r.studentUid===uid && r.status!=="CANCELLED" && (r.refundScope==="BILL" || r.paymentKey || r.billNo));
+  const billRefunds=Object.entries(mrpspPaymentCache.refunds||{}).map(([key,r])=>({key,...r})).filter(r=>r && r.studentUid===uid && r.status!=="CANCELLED" && r.mode!=="DUE_CLEAR" && r.nonRefundableAdjustment!==true && Number(r.amount)>0 && (r.refundScope==="BILL" || r.paymentKey || r.billNo));
   const bills=mrpspBillApprovedPayments(uid).map(p=>{
     const billNo="MRPSP-RCPT-"+String(p.key).slice(-10).toUpperCase();
     const linked=billRefunds.filter(r=>r.paymentKey===p.key || r.billNo===billNo);
@@ -19121,7 +19131,7 @@ function mrpspComputeStudentRefundedTotal(uid, refundsMap, excludeKey = ""){
   if (!uid) return 0;
   const total = mrpspGetStudentWiseRefunds(refundsMap).reduce((sum, r) => {
     if (r.key === excludeKey) return sum;
-    if (r.studentUid === uid && r.status !== "CANCELLED") {
+    if (r.studentUid === uid && r.status !== "CANCELLED" && r.mode !== "DUE_CLEAR" && r.nonRefundableAdjustment !== true && Number(r.amount) > 0) {
       return sum + (Number(r.amount) || 0);
     }
     return sum;
@@ -19245,7 +19255,7 @@ window.mrpspAdminMarkStudentRefund = async function(){
     if(!student)return alert("The bill's student account could not be found.");
     const billAmount=Number(bill.amount)||0;
     if(billAmount<=0)return alert("The selected bill has no valid paid amount.");
-    const allRefunds=mrpspGetStudentWiseRefunds(liveRefunds).filter(r=>r.status!=="CANCELLED");
+    const allRefunds=mrpspGetStudentWiseRefunds(liveRefunds).filter(r=>r.status!=="CANCELLED" && r.mode!=="DUE_CLEAR" && r.nonRefundableAdjustment!==true && Number(r.amount)>0);
     const billRefunded=allRefunds.filter(r=>r.studentUid===bill.studentUid&&(r.paymentKey===bill.key||r.billNo===bill.billNo))
       .reduce((sum,r)=>sum+(Number(r.amount)||0),0);
     const billRemaining=Math.max(0,Number((billAmount-billRefunded).toFixed(2)));
@@ -19408,6 +19418,8 @@ window.mrpspStudentSelectRefundMode = async function(refundKey, mode){
           modeLocked: true,
           modeSelectedAt: now,
           status: "CLOSED",
+          nonRefundableAdjustment: true,
+          adjustmentType: "VERIFIED_STUDENT_PAYMENT_DUE_CLEAR",
           settledAt: now,
           closedAt: now,
           closedBy: auth.currentUser.email || auth.currentUser.uid,
@@ -19580,7 +19592,10 @@ function mrpspRenderRefunds(){
   const summaryHost = document.getElementById("mrpspRefundFundSummary");
   const billSelect = document.getElementById("mrpspRefundBillSelect");
 
+  // Only positive-value, genuinely refundable cases belong in the Refund List.
+  // Due-clear adjustments are verified payments and are permanently non-refundable.
   const refunds = mrpspGetStudentWiseRefunds(mrpspPaymentCache.refunds)
+    .filter(r => Number(r.amount)>0 && r.mode!=="DUE_CLEAR" && r.nonRefundableAdjustment!==true && r.status!=="CLOSED" && r.status!=="CANCELLED")
     .sort((a, b) => (Number(b.createdAt) || 0) - (Number(a.createdAt) || 0));
 
   const model = mrpspBuildDues();
@@ -19603,7 +19618,7 @@ function mrpspRenderRefunds(){
         billNo:"MRPSP-RCPT-"+String(p.key).slice(-10).toUpperCase()
       })));
       billSelect.innerHTML='<option value="">Select an approved bill number</option>'+bills.map(b=>{
-        const refunded=refunds.filter(r=>r.studentUid===b.studentUid&&(r.paymentKey===b.key||r.billNo===b.billNo)&&r.status!=="CANCELLED")
+        const refunded=mrpspGetStudentWiseRefunds(mrpspPaymentCache.refunds).filter(r=>r.studentUid===b.studentUid&&(r.paymentKey===b.key||r.billNo===b.billNo)&&r.status!=="CANCELLED"&&r.mode!=="DUE_CLEAR"&&r.nonRefundableAdjustment!==true&&Number(r.amount)>0)
           .reduce((sum,r)=>sum+(Number(r.amount)||0),0);
         const remaining=Math.max(0,Number((Number(b.amount||0)-refunded).toFixed(2)));
         return `<option value="${mrpspSafe(b.key)}">${mrpspSafe(b.billNo)} | ${mrpspSafe(b.studentName)} | Bill ${mrpspMoney(b.amount)} | Refundable ${mrpspMoney(remaining)}</option>`;
@@ -19670,7 +19685,7 @@ function mrpspRenderRefunds(){
       return;
     }
 
-    studentHost.innerHTML = `<h4>My Refund Cases</h4>
+    studentHost.innerHTML = `<div class="mrpsp-refund-heading"><div><h4 style="margin:0">My Refunds</h4><p class="pay-muted" style="margin:5px 0 0">Only refundable amounts above ₹0 are listed here. Due adjustments are permanent verified payments and cannot be refunded.</p></div><span class="mrpsp-refund-count">${own.length} ACTIVE / REFUNDABLE</span></div>
       ${myDueSummary ? `<p class="pay-muted">${myDueSummary}</p>` : ""}
       ${own.length ? own.map(r => {
         let body = "";
@@ -20083,7 +20098,7 @@ window.mrpspLoadPaymentReviewQueue = async function(){
       .forEach(x=>{legacyPaidByStudent[x.studentUid]=(legacyPaidByStudent[x.studentUid]||0)+(Number(x.amount)||0);});
     const closedRefunds = {};
     Object.values(mrpspPaymentCache.refunds || {}).forEach(r=>{
-      if(!r || r.workflowType!=="STUDENT_WISE_REFUND" || r.status!=="CLOSED" || !r.studentUid) return;
+      if(!r || r.workflowType!=="STUDENT_WISE_REFUND" || r.status!=="CLOSED" || r.mode==="DUE_CLEAR" || r.nonRefundableAdjustment===true || !r.studentUid) return;
       closedRefunds[r.studentUid]=(closedRefunds[r.studentUid]||0)+(Number(r.amount)||0);
     });
     model.rows.forEach(st=>{
