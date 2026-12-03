@@ -18778,22 +18778,28 @@ function mrpspBuildDues(){
       approvedPayments[req.createdBy]=(approvedPayments[req.createdBy]||0)+(Number(linked.amount||req.amount)||0);
     }
   });
-  // Only successfully CLOSED student refunds reduce the student's net payment credit.
-  const refundedTotals={};
+  // Every completed refund is shown in Refund. Carry Forward treats its destination
+  // differently: DUE_CLEAR was adjusted against dues, while CREDIT_TO_ACCOUNT was paid out.
+  const refundedTotals={}, dueClearTotals={}, bankRefundTotals={};
   mrpspGetStudentWiseRefunds(mrpspPaymentCache.refunds||{}).forEach(r=>{
-    if(r.status==="CLOSED" && r.mode!=="DUE_CLEAR" && r.nonRefundableAdjustment!==true && r.studentUid){
-      refundedTotals[r.studentUid]=(refundedTotals[r.studentUid]||0)+(Number(r.amount)||0);
+    if(r.status==="CLOSED" && r.studentUid && Number(r.amount)>0){
+      const amount=Number(r.amount)||0, uid=r.studentUid;
+      refundedTotals[uid]=(refundedTotals[uid]||0)+amount;
+      if(r.mode==="DUE_CLEAR") dueClearTotals[uid]=(dueClearTotals[uid]||0)+amount;
+      else if(r.mode==="CREDIT_TO_ACCOUNT") bankRefundTotals[uid]=(bankRefundTotals[uid]||0)+amount;
     }
   });
   const rows=students.map(st=>{
     const paid=Number((approvedPayments[st.uid]||0).toFixed(2));
     const refundedTotal=Number((refundedTotals[st.uid]||0).toFixed(2));
+    const dueClearRefund=Number((dueClearTotals[st.uid]||0).toFixed(2));
+    const bankRefund=Number((bankRefundTotals[st.uid]||0).toFixed(2));
     const exempt=exemptSet.has(st.uid);
     const due=exempt?0:perStudent;
-    // Positive = outstanding due; negative = credit carried forward.
-    const effectivePayment=paid;
-    const balance=Number((due-paid).toFixed(2));
-    return {...st,exempt,due,paid,grossPaid:paid,refundedTotal,balance,overpaid:Math.max(0,-balance)};
+    // Carry Forward = Dues - Admin-approved payment - DUE_CLEAR + bank refund.
+    // Due Clear is already included in approved payments, so subtract it to avoid double-counting.
+    const balance=Number((due-paid-dueClearRefund+bankRefund).toFixed(2));
+    return {...st,exempt,due,paid,grossPaid:paid,refundedTotal,dueClearRefund,bankRefund,balance,overpaid:Math.max(0,-balance)};
   });
   return {students,rows,assetTotal,exemptionTotal,exemptCount:exemptSet.size,liableCount,perStudent,exemptions,allExemptions,finance};
 }
@@ -18928,7 +18934,7 @@ window.mrpspRenderSelectedDues=function(){
     const mode=r.mode==="DUE_CLEAR"?"Adjusted against dues":r.mode==="CREDIT_TO_ACCOUNT"?"Credit to account":"Awaiting student choice";
     return `<tr><td><b>${mrpspSafe("MRPSP-REF-"+String(r.key).slice(-10).toUpperCase())}</b></td><td>${mrpspSafe(billNo)}</td><td>${mrpspDate(r.closedAt||r.createdAt)}</td><td>${mrpspMoney(r.amount)}</td><td>${mrpspSafe(mode)}</td><td><span class="pay-chip ${status==="REFUNDED"?"ok":status==="CANCELLED"?"bad":"warn"}">${status}</span></td><td>${status==="REFUNDED"?`<button type="button" class="success" onclick="window.mrpspDownloadRefundReceipt('${mrpspSafe(r.key)}')">DOWNLOAD REFUND BILL</button>`:"—"}</td></tr>`;
   }).join("")||'<tr><td colspan="7">No refund bills or refund transactions found.</td></tr>'}</tbody></table></div>
-  <p class="pay-muted" style="margin-top:12px">Current accounting rule: Carry Forward = Dues − Admin-approved payment (gross verified bills). Refund remains displayed separately and does not alter this carry-forward formula. The old stored/previous carry-forward calculation is not added again. All values are recalculated from the latest dues and approved bills whenever this view refreshes. A negative carry-forward is a credit; a positive carry-forward is still due. Current dues: ${mrpspMoney(student.due)}.</p>`;
+  <p class="pay-muted" style="margin-top:12px">Current accounting rule: Refund = sum of all completed refunds. Carry Forward = Dues − Admin-approved payment − DUE CLEAR refund (adjusted against dues) + CREDIT TO ACCOUNT refund (paid to bank/account). Values recalculate from current records whenever this view refreshes. A negative carry-forward is a credit; a positive carry-forward is still due. Current dues: ${mrpspMoney(student.due)}.</p>`;
 };
 
 // Permanently delete a bill and every database record linked to it. The affected student is emailed; no deletion notice is sent to other users.
@@ -20194,19 +20200,28 @@ window.mrpspLoadPaymentReviewQueue = async function(){
     const legacyPaidByStudent={};
     model.finance.filter(x=>(x.legacyPaymentLinked===true || x.source==="PRE_FEATURE_MASTER_LEDGER_PAYMENT")&&x.status==="Approved"&&x.studentUid)
       .forEach(x=>{legacyPaidByStudent[x.studentUid]=(legacyPaidByStudent[x.studentUid]||0)+(Number(x.amount)||0);});
-    const closedRefunds = {};
+    const creditToAccountRefunds = {};
+    const displayedRefunds = {};
     Object.values(mrpspPaymentCache.refunds || {}).forEach(r=>{
-      if(!r || r.workflowType!=="STUDENT_WISE_REFUND" || r.status!=="CLOSED" || r.mode==="DUE_CLEAR" || r.nonRefundableAdjustment===true || !r.studentUid) return;
-      closedRefunds[r.studentUid]=(closedRefunds[r.studentUid]||0)+(Number(r.amount)||0);
+      if(!r || r.workflowType!=="STUDENT_WISE_REFUND" || r.status!=="CLOSED" || r.nonRefundableAdjustment===true || !r.studentUid || Number(r.amount)<=0) return;
+      displayedRefunds[r.studentUid]=(displayedRefunds[r.studentUid]||0)+(Number(r.amount)||0);
+      // Credit to Account is actual money paid back to the student, so subtract it
+      // from Admin-approved payments. Due Clear is an adjustment against dues and
+      // is already represented as a verified-payment credit by the settlement helper.
+      if(r.mode==="CREDIT_TO_ACCOUNT")
+        creditToAccountRefunds[r.studentUid]=(creditToAccountRefunds[r.studentUid]||0)+(Number(r.amount)||0);
     });
     model.rows.forEach(st=>{
-      // Include completed due-settlement adjustments as verified payments in gross.
+      // Gross approved bills plus verified Due Clear settlements, less completed
+      // Credit to Account payouts. Recompute from source records on every refresh.
       const billPayments=mrpspBillApprovedPayments(st.uid);
       const billListGross=billPayments.reduce((sum,p)=>sum+(Number(p.amount)||0),0);
-      const grossPaid=Number((billListGross+(legacyPaidByStudent[st.uid]||0)).toFixed(2));
+      const rawApproved=Number((billListGross+(legacyPaidByStudent[st.uid]||0)).toFixed(2));
+      const creditPayout=Number((creditToAccountRefunds[st.uid]||0).toFixed(2));
+      const grossPaid=Number(Math.max(0,rawApproved-creditPayout).toFixed(2));
       st.paid=grossPaid;
-      const refundedTotal=Number((closedRefunds[st.uid]||0).toFixed(2));
-      const netPaid=Number(Math.max(0,grossPaid-refundedTotal).toFixed(2));
+      const refundedTotal=Number((displayedRefunds[st.uid]||0).toFixed(2));
+      const netPaid=grossPaid;
       st.grossPaid=grossPaid;
       st.refundedTotal=refundedTotal;
       st.netPaid=netPaid;
