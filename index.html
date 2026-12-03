@@ -18763,7 +18763,8 @@ function mrpspBuildDues(){
     const exempt=exemptSet.has(st.uid);
     const due=exempt?0:perStudent;
     // Positive = outstanding due; negative = credit carried forward.
-    const balance=Number((due-paid+refundedTotal).toFixed(2));
+    const effectivePayment=paid;
+    const balance=Number((due-paid).toFixed(2));
     return {...st,exempt,due,paid,grossPaid:paid,refundedTotal,balance,overpaid:Math.max(0,-balance)};
   });
   return {students,rows,assetTotal,exemptionTotal,exemptCount:exemptSet.size,liableCount,perStudent,exemptions,allExemptions,finance};
@@ -18830,7 +18831,7 @@ function mrpspRenderStudentWise(model){
     ["Per-student due",mrpspMoney(model.perStudent)],
     ["Students liable",model.liableCount]
   ].map(x=>`<div class="pay-stat"><span class="pay-muted">${x[0]}</span><b>${x[1]}</b></div>`).join("");
-  host.innerHTML=`<table><thead><tr><th>Student</th><th>Dues</th><th>Admin-approved payment</th><th>Effective payment</th><th>Refund</th><th>Carry Forward</th><th>Type</th>${isAdmin?'<th>Bill management</th>':''}</tr></thead><tbody>${model.rows.map(s=>{const effective=Number(s.effectivePayment??s.netPaid??((Number(s.grossPaid??s.paid)||0)-(Number(s.refundedTotal)||0)));const carry=Number(s.carryForward??s.balance??(Number(s.due)-effective));return `<tr><td><b>${mrpspSafe(mrpspName(s))}</b></td><td>${mrpspMoney(s.due)}</td><td>${mrpspMoney(s.grossPaid ?? s.paid)}</td><td><b>${mrpspMoney(effective)}</b></td><td>${mrpspMoney(s.refundedTotal || 0)}</td><td><b style="color:${carry<0?'#15803d':carry>0?'#b45309':'inherit'}">${carry<0?mrpspMoney(Math.abs(carry))+' credit':mrpspMoney(carry)+' due'}</b></td><td>${s.exempt?'<span class="pay-chip warn">FIXED</span>':'<span class="pay-chip ok">DYNAMIC</span>'}</td>${isAdmin?`<td><button type="button" class="secondary" style="font-size:11px;padding:7px 9px" onclick="window.mrpspOpenStudentStatement('${mrpspSafe(s.uid)}')">VIEW / DELETE BILLS</button></td>`:''}</tr>`}).join("")||`<tr><td colspan="${isAdmin?8:7}">No student accounts found.</td></tr>`}</tbody></table>`;
+  host.innerHTML=`<table><thead><tr><th>Student</th><th>Dues</th><th>Admin-approved payment</th><th>Refund</th><th>Carry Forward</th><th>Type</th>${isAdmin?'<th>Bill management</th>':''}</tr></thead><tbody>${model.rows.map(s=>{const gross=Number(s.grossPaid??s.paid)||0;const carry=Number((Number(s.due)-gross).toFixed(2));return `<tr><td><b>${mrpspSafe(mrpspName(s))}</b></td><td>${mrpspMoney(s.due)}</td><td>${mrpspMoney(gross)}</td><td>${mrpspMoney(s.refundedTotal || 0)}</td><td><b style="color:${carry<0?'#15803d':carry>0?'#b45309':'inherit'}">${carry<0?mrpspMoney(Math.abs(carry))+' credit':mrpspMoney(carry)+' due'}</b></td><td>${s.exempt?'<span class="pay-chip warn">FIXED</span>':'<span class="pay-chip ok">DYNAMIC</span>'}</td>${isAdmin?`<td><button type="button" class="secondary" style="font-size:11px;padding:7px 9px" onclick="window.mrpspOpenStudentStatement('${mrpspSafe(s.uid)}')">VIEW / DELETE BILLS</button></td>`:''}</tr>`}).join("")||`<tr><td colspan="${isAdmin?8:7}">No student accounts found.</td></tr>`}</tbody></table>`;
 }
 
 window.mrpspOpenStudentStatement=function(uid){
@@ -18874,7 +18875,6 @@ window.mrpspRenderSelectedDues=function(){
   host.innerHTML=`<div class="pay-grid">
     <div class="pay-stat"><span class="pay-muted">Dues</span><b>${mrpspMoney(student.due)}</b></div>
     <div class="pay-stat"><span class="pay-muted">Admin-approved payment</span><b>${mrpspMoney(student.grossPaid ?? student.paid)}</b></div>
-    <div class="pay-stat"><span class="pay-muted">Effective payment</span><b>${mrpspMoney(student.effectivePayment ?? student.netPaid ?? ((Number(student.grossPaid ?? student.paid)||0)-(Number(student.refundedTotal)||0)))}</b></div>
     <div class="pay-stat"><span class="pay-muted">Refund</span><b>${mrpspMoney(student.refundedTotal || 0)}</b></div>
     <div class="pay-stat"><span class="pay-muted">${student.balance<0?'Carry Forward (Credit)':'Carry Forward (Due)'}</span><b style="color:${student.balance>0?'#b45309':'#15803d'}">${student.balance<0?'-'+mrpspMoney(Math.abs(student.balance)):mrpspMoney(student.balance)}</b></div>
     <div class="pay-stat"><span class="pay-muted">Type</span><b>${student.exempt?'FIXED':'DYNAMIC'}</b></div>
@@ -18900,7 +18900,7 @@ window.mrpspRenderSelectedDues=function(){
     const mode=r.mode==="DUE_CLEAR"?"Adjusted against dues":r.mode==="CREDIT_TO_ACCOUNT"?"Credit to account":"Awaiting student choice";
     return `<tr><td><b>${mrpspSafe("MRPSP-REF-"+String(r.key).slice(-10).toUpperCase())}</b></td><td>${mrpspSafe(billNo)}</td><td>${mrpspDate(r.closedAt||r.createdAt)}</td><td>${mrpspMoney(r.amount)}</td><td>${mrpspSafe(mode)}</td><td><span class="pay-chip ${status==="REFUNDED"?"ok":status==="CANCELLED"?"bad":"warn"}">${status}</span></td><td>${status==="REFUNDED"?`<button type="button" class="success" onclick="window.mrpspDownloadRefundReceipt('${mrpspSafe(r.key)}')">DOWNLOAD REFUND BILL</button>`:"—"}</td></tr>`;
   }).join("")||'<tr><td colspan="7">No refund bills or refund transactions found.</td></tr>'}</tbody></table></div>
-  <p class="pay-muted" style="margin-top:12px">Effective payment = Admin-approved payment − completed refunds. Carry Forward = Dues − Effective payment. These values are recalculated whenever the payment view refreshes. Active and cancelled refunds do not affect the balance. Due calculation: active exemption members pay their Admin-entered fixed amount for the selected period. The remaining approved asset purchase cost is divided equally among all other payable members, including Project Head. Your current due is ${mrpspMoney(student.due)}. Any verified payment above the calculated dues appears as a negative balance (credit) and is automatically carried forward against future dues as new approved asset costs are added.</p>`;
+  <p class="pay-muted" style="margin-top:12px">Current accounting rule: Carry Forward = Dues − Admin-approved payment (gross verified bills). Refund remains displayed separately and does not alter this carry-forward formula. The old stored/previous carry-forward calculation is not added again. All values are recalculated from the latest dues and approved bills whenever this view refreshes. A negative carry-forward is a credit; a positive carry-forward is still due. Current dues: ${mrpspMoney(student.due)}.</p>`;
 };
 
 // Permanently delete a bill and every database record linked to it. The affected student is emailed; no deletion notice is sent to other users.
@@ -20469,15 +20469,16 @@ window.mrpspDownloadPaidReceipt=function(requestKey){
     const rows=model.rows.map(st=>{
       const fixed=byStudent.get(st.uid);
       const due=fixed?Math.max(0,Number(fixed.amount)||0):perStudent;
-      // Gross paid comes from approved bills. Only CLOSED refunds reduce it.
-      // Active/open and cancelled refund cases do not affect the account balance.
+      // Gross paid comes from approved bills. Refund is displayed separately and is not subtracted in the carry-forward formula.
       const grossPaid=Number((Number(st.grossPaid ?? st.paid)||0).toFixed(2));
       const completedRefunds=Number((Number(st.refundedTotal)||0).toFixed(2));
-      const effectivePayment=Number((grossPaid-completedRefunds).toFixed(2));
-      // Effective Payment = Admin-approved Payment - Refund.
-      // Carry Forward = Dues - Effective Payment. Recomputed on every model build.
-      const netPaid=effectivePayment;
-      const balance=Number((due-effectivePayment).toFixed(2));
+      // Single source of truth: no saved/legacy carry-forward is added to dues.
+      // Every refresh recomputes Carry Forward = Dues - Admin-approved payment (gross) from current records.
+      const toPaise=value=>Math.round((Number(value)||0)*100);
+      const effectivePaise=toPaise(grossPaid);
+      const effectivePayment=grossPaid;
+      const netPaid=grossPaid;
+      const balance=Number(((toPaise(due)-toPaise(grossPaid))/100).toFixed(2));
       return {
         ...st,
         exempt:!!fixed,
