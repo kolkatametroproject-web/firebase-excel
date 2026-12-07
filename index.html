@@ -813,6 +813,10 @@ tr:hover { background: #fcfcfd; }
 /* Quick transaction login page stacks both cards and remains scrollable on smaller screens. */
 #loginSection { flex-direction: column; padding: 28px 0; overflow-x: hidden; overflow-y: auto; box-sizing: border-box; gap: 18px; }
 #loginSection > .login-card { flex-shrink: 0; }
+@media (prefers-reduced-motion: reduce), (max-width: 700px) {
+  .metro-train, .speed-line, #loginSection::before, .login-glow { animation: none !important; }
+}
+.login-card { backdrop-filter: none !important; -webkit-backdrop-filter: none !important; }
 </style>
 <style>
 /* Universal close control for every modal / floating overlay */
@@ -963,6 +967,10 @@ tr:hover { background: #fcfcfd; }
     <button class="danger" onclick="logout()" style="padding:6px 12px; font-size:11px;">TERMINATE SESSION</button>
   </div>
 </header>
+<div id="mrpspSessionStrip" class="hidden" style="position:sticky;top:0;z-index:1000;background:#eaf2ff;color:#12345b;padding:8px 16px;font-weight:800;display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;border-bottom:1px solid #c7d8f3">
+  <span>SESSION WORK TIME: <b id="mrpspWorkClock">00:00:00</b></span>
+  <span>ONLINE CHECK: Every 20 minutes | AUTO LOGOUT: 60 minutes</span>
+</div>
 <section id="loginSection">
   
   <!-- Animated Metro Background Scene -->
@@ -5361,6 +5369,48 @@ preloadModels();
 // ==========================================
 // 1. UPDATED LOGIN FUNCTION
 // ==========================================
+// Lightweight per-login work timer and periodic presence confirmation.
+let mrpspSessionTicker = null;
+let mrpspSessionCheck = null;
+let mrpspSessionStart = 0;
+let mrpspPromptBusy = false;
+window.mrpspStartTimedSession = function(uid) {
+  if (mrpspSessionTicker) clearInterval(mrpspSessionTicker);
+  if (mrpspSessionCheck) clearInterval(mrpspSessionCheck);
+  const key = "mrpsp_session_start_" + uid;
+  const saved = Number(localStorage.getItem(key) || 0);
+  mrpspSessionStart = saved && Date.now() - saved < 3600000 ? saved : Date.now();
+  localStorage.setItem(key, String(mrpspSessionStart));
+  const strip = document.getElementById("mrpspSessionStrip");
+  if (strip) strip.classList.remove("hidden");
+  const tick = () => {
+    const elapsed = Date.now() - mrpspSessionStart;
+    const clock = document.getElementById("mrpspWorkClock");
+    if (clock) {
+      const sec = Math.max(0, Math.floor(elapsed / 1000));
+      clock.textContent = [Math.floor(sec/3600), Math.floor((sec%3600)/60), sec%60]
+        .map(n => String(n).padStart(2,"0")).join(":");
+    }
+    if (elapsed >= 3600000) {
+      clearInterval(mrpspSessionTicker); clearInterval(mrpspSessionCheck);
+      alert("Your 1-hour working session is complete. You will be logged out now.");
+      signOut(auth).finally(() => { localStorage.removeItem(key); });
+    }
+  };
+  tick();
+  mrpspSessionTicker = setInterval(tick, 1000);
+  mrpspSessionCheck = setInterval(async () => {
+    if (mrpspPromptBusy || Date.now() - mrpspSessionStart >= 3600000) return;
+    mrpspPromptBusy = true;
+    const stillOnline = confirm("20-minute online check: Are you still working in the MRPSP portal?\\n\\nChoose OK to continue. Cancel will log you out.");
+    mrpspPromptBusy = false;
+    if (!stillOnline) {
+      localStorage.removeItem(key);
+      await signOut(auth);
+      alert("You were logged out because the online check was not confirmed.");
+    }
+  }, 1200000);
+};
 window.login = () => {
     const emailField = document.getElementById("email");
     const passField = document.getElementById("password");
@@ -5374,6 +5424,7 @@ window.login = () => {
     signInWithEmailAndPassword(auth, emailField.value, passField.value)
     .then(async (userCredential) => {
         const user = userCredential.user;
+        mrpspStartTimedSession(user.uid);
         const userSnap = await get(projectAwareRef( `users/${user.uid}`));
         const u = userSnap.val();
 
