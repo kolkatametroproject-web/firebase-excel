@@ -5365,7 +5365,7 @@ async function preloadModels() {
         modelsLoaded = true;
     } catch(e) { console.error("Model Error", e); }
 }
-preloadModels();
+// AI biometric models now load only when camera verification is opened.
 // ==========================================
 // 1. UPDATED LOGIN FUNCTION
 // ==========================================
@@ -6358,7 +6358,15 @@ async function initCamera(isVerify) {
         }
         
         // Remove specific width/height constraints to let the camera decide
-stream = await navigator.mediaDevices.getUserMedia({ video: true });
+stream = await navigator.mediaDevices.getUserMedia({
+            video: {
+                facingMode: "user",
+                width: { ideal: 640, max: 640 },
+                height: { ideal: 480, max: 480 },
+                frameRate: { ideal: 15, max: 15 }
+            },
+            audio: false
+        });
         vid.srcObject = stream;
         vid.onloadedmetadata = () => {
             vid.play();
@@ -6635,26 +6643,32 @@ async function startRealTimeDetection(video, canvas) {
     const displaySize = { width: video.videoWidth || 320, height: video.videoHeight || 240 };
     faceapi.matchDimensions(canvas, displaySize);
     if (detectionLoop) clearInterval(detectionLoop);
+    let detectionBusy = false;
     detectionLoop = setInterval(async () => {
-        if (!stream) return;
-        const options = new faceapi.TinyFaceDetectorOptions({ inputSize: 320, scoreThreshold: 0.5 });
-        const detection = await faceapi.detectSingleFace(video, options).withFaceLandmarks().withFaceDescriptor();
-        const ctx = canvas.getContext('2d');
-        ctx.clearRect(0, 0, canvas.width, canvas.height);
-        if (detection) {
-            const resizedDetections = faceapi.resizeResults(detection, displaySize);
-            const box = resizedDetections.detection.box;
-            const drawBox = new faceapi.draw.DrawBox(box, { label: "Face Locked", boxColor: "#00ff00" });
-            drawBox.draw(canvas);
-            currentDescriptor = detection.descriptor;
+        if (!stream || detectionBusy || video.readyState < 2) return;
+        detectionBusy = true;
+        try {
+            // Live preview performs only lightweight face detection.
+            // Full landmarks + descriptor are calculated once when the user presses Scan.
+            const detection = await faceapi.detectSingleFace(
+                video, new faceapi.TinyFaceDetectorOptions({ inputSize: 160, scoreThreshold: 0.55 })
+            );
+            const ctx = canvas.getContext('2d');
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
             const btn = document.getElementById("btnCapture");
-            if(btn && !btn.disabled) btn.style.border = "2px solid #00ff00";
-        } else {
-            currentDescriptor = null;
-            const btn = document.getElementById("btnCapture");
-            if(btn) btn.style.border = "1px solid #004494";
+            if (detection) {
+                const resized = faceapi.resizeResults(detection, displaySize);
+                new faceapi.draw.DrawBox(resized.box, { label: "Face Detected", boxColor: "#00ff00" }).draw(canvas);
+                if(btn && !btn.disabled) btn.style.border = "2px solid #00ff00";
+            } else if(btn) {
+                btn.style.border = "1px solid #004494";
+            }
+        } catch (e) {
+            console.warn("Lightweight face preview error:", e);
+        } finally {
+            detectionBusy = false;
         }
-    }, 100);
+    }, 350);
 }
 
 function stopCamera() {
