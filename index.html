@@ -6684,22 +6684,35 @@ function stopCamera() {
 }
 
 function updateStatus(m,c) { const e=document.getElementById("faceStatus"); if(e) {e.innerText=m; e.style.color=c;} }
+  async function extractFaceDescriptor() {
+    const vid = document.getElementById("cameraFeed");
+    if (!vid || vid.readyState < 2) return null;
+
+    if (!modelsLoaded) {
+        updateStatus("Loading AI Models...", "yellow");
+        await preloadModels();
+    }
+
+    const detection = await faceapi
+        .detectSingleFace(vid, new faceapi.TinyFaceDetectorOptions({ inputSize: 224, scoreThreshold: 0.5 }))
+        .withFaceLandmarks()
+        .withFaceDescriptor();
+
+    return detection ? detection.descriptor : null;
+}
 window.handleFaceScan = async () => {
-    const btn = document.getElementById("btnCapture");
-    if(!currentDescriptor) { updateStatus("❌ No Face Detected.", "red"); return; }
-    
+   const btn = document.getElementById("btnCapture");
     btn.disabled = true;
-    btn.innerText = "Processing...";
-    updateStatus("Analyzing Biometrics...", "cyan");
+    btn.innerText = "Scanning...";
+    updateStatus("Capturing Facial Geometry...", "cyan");
 
     try {
-        // Face descriptor is sent to the trusted callable. User profiles and face templates
-        // are never downloaded to this public browser session.
-        if (scanMode === 'QUICK_TRANSACTION_FACE') {
-            updateStatus('Verifying identity and committing transaction securely…', 'cyan');
-            await window.commitQuickAssetTransaction(Array.from(currentDescriptor));
-            return;
+        currentDescriptor = await extractFaceDescriptor();
+        if (!currentDescriptor) {
+            throw new Error("No face detected. Center your face in good lighting and try again.");
         }
+
+        updateStatus("Analyzing Biometrics...", "cyan");
 
         // --- MODE 1: RECEIVER VERIFICATION ---
         if(scanMode === 'RECEIVER') {
@@ -6799,24 +6812,46 @@ window.handleFaceScan = async () => {
 
     } catch (error) {
         console.error(error);
-        updateStatus("❌ " + error.message, "red");
+        if (error.message === "Face Mismatch" && scanMode === "LOGIN") {
+            handleFail();
+        } else {
+            updateStatus("❌ " + error.message, "red");
+        }
         btn.disabled = false;
         btn.innerText = "📸 Retry Scan";
     }
 };
-
 window.registerNewFace = async () => {
-    if(!currentDescriptor) { updateStatus("❌ Camera cannot see face clearly.", "orange"); return; }
-    regSamples.push(Array.from(currentDescriptor));
-    const count = regSamples.length;
-    updateRegDots(count);
-    if(count < 3) {
-        updateStatus(`✅ Sample ${count}/3 Captured.`, "lightgreen");
-        document.getElementById("btnCapture").innerText = `📸 Capture Sample ${count + 1} of 3`;
-    } else {
-        updateStatus("💾 Saving...", "yellow");
-        await update(projectAwareRef( `users/${currentUser.uid}`), { faceData: regSamples });
-        alert("Registration Complete!"); location.reload();
+    const btn = document.getElementById("btnCapture");
+    btn.disabled = true;
+    updateStatus("Capturing Sample...", "cyan");
+
+    try {
+        currentDescriptor = await extractFaceDescriptor();
+        if (!currentDescriptor) {
+            updateStatus("❌ Camera cannot see face clearly. Adjust lighting.", "orange");
+            btn.disabled = false;
+            return;
+        }
+
+        regSamples.push(Array.from(currentDescriptor));
+        const count = regSamples.length;
+        updateRegDots(count);
+
+        if (count < 3) {
+            updateStatus(`✅ Sample ${count}/3 Captured. Slightly turn your head.`, "lightgreen");
+            btn.innerText = `📸 Capture Sample ${count + 1} of 3`;
+            btn.disabled = false;
+        } else {
+            updateStatus("💾 Saving Biometrics...", "yellow");
+            await update(projectAwareRef(`users/${currentUser.uid}`), { faceData: regSamples });
+            alert("Face ID Registration Complete!");
+            location.reload();
+        }
+    } catch (e) {
+        console.error(e);
+        updateStatus("❌ Registration Error: " + e.message, "red");
+        btn.disabled = false;
     }
 };
 // --- FIXED: LOAD ALL STATION DATA (Corrected ID Match) ---
