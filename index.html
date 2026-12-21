@@ -1787,6 +1787,10 @@ img, video, canvas {
         <button onclick="loadAdminPanel()" class="secondary"><i class="fas fa-sync"></i> Refresh Data</button>
       </div>
 
+      <div style="margin-top:18px;padding:16px;border:1px solid #cbd5e1;border-left:5px solid #2563eb;border-radius:10px;background:#f8fbff;">
+        <h4 style="margin:0 0 8px;color:#1e3a8a;"><i class="fas fa-user-shield"></i> Administrator Role Management</h4>
+        <p style="margin:0;color:#475569;font-size:12px;">Any active administrator can promote a user. Removing an administrator requires approval from at least <b>two different active administrators</b>. Self-removal votes are not allowed.</p>
+      </div>
       <h4 style="background:#f1f5f9; padding:10px; border-left: 3px solid var(--metro-blue); margin-top: 20px;">1. Personnel Status & Security</h4>
       <div class="table-wrapper">
       <table>
@@ -3993,7 +3997,7 @@ img, video, canvas {
 // --- FIREBASE IMPORTS (Standard Stable Version) ---
 import { initializeApp } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-app.js";
 import { getAuth, signInWithEmailAndPassword, signOut, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-auth.js";
-import { getDatabase, ref, get, query, orderByChild, equalTo, update, push, remove, set, serverTimestamp, onValue, off, limitToLast, onDisconnect } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-database.js";
+import { getDatabase, ref, get, query, orderByChild, equalTo, update, push, remove, set, runTransaction, serverTimestamp, onValue, off, limitToLast, onDisconnect } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-database.js";
 // Permanent QR payment workflow: members submit only a pending request; admins verify and credit funds.
 const MRPSP_PAYMENT_QR_PATH = "system_settings/permanentPaymentQr";
 let mrpspPaymentRequestsListener = null;
@@ -4699,7 +4703,7 @@ let quickTxnBusy = false;
 function projectAwareRef(path) {
     if (typeof path !== "string") return ref(db, path);
     const normalized = path.replace(/^\/+/, "");
-    const sharedPath = /^(users|admins|status|system_settings)(\/|$)/.test(normalized);
+    const sharedPath = /^(users|admins|adminRemovalRequests|status|system_settings)(\/|$)/.test(normalized);
     if (activeProject === "CCRAS" && !sharedPath) {
         return ref(db, `projects/CCRAS/${normalized}`);
     }
@@ -5719,7 +5723,7 @@ onAuthStateChanged(auth, (user) => {
     const userRef = projectAwareRef( `users/${user.uid}`);
 
     // Listen to user data in Realtime DB
-    onValue(userRef, (snap) => {
+    onValue(userRef, async (snap) => {
         const u = snap.val();
 
         // 1. BRAND NEW USER (No DB entry yet) OR MISSING NAME
@@ -5777,8 +5781,17 @@ onAuthStateChanged(auth, (user) => {
         document.getElementById("authContainer").classList.remove("hidden");
         document.getElementById("loginSection").classList.add("hidden");
 
-        // Set Admin Privileges
-        isAdmin = ADMIN_EMAILS.some(e => e.toLowerCase() === user.email.toLowerCase());
+        // Explicit admin role records override the bootstrap-email list.
+        try {
+            const roleSnap = await get(projectAwareRef(`admins/${user.uid}`));
+            const roleRecord = roleSnap.exists() ? roleSnap.val() : null;
+            isAdmin = roleRecord && typeof roleRecord.active === "boolean"
+                ? roleRecord.active
+                : ADMIN_EMAILS.includes(String(user.email || "").toLowerCase());
+        } catch (roleError) {
+            console.error("Could not load dynamic admin role:", roleError);
+            isAdmin = ADMIN_EMAILS.includes(String(user.email || "").toLowerCase());
+        }
         if (window.mrpspInitPaymentFeatures) window.mrpspInitPaymentFeatures();
         if (isAdmin) {
             document.getElementById("adminBadge")?.classList.remove("hidden");
@@ -7247,6 +7260,13 @@ window.loadAdminPanel = () => {
     
     let localUsers = {};
     let localStatus = {};
+    let localAdmins = {};
+    let localRemovalRequests = {};
+    const isUserAdmin = (uid, userRecord) => {
+        const role = localAdmins[uid];
+        if (role && typeof role.active === "boolean") return role.active;
+        return ADMIN_EMAILS.includes(String(userRecord?.email || "").toLowerCase());
+    };
 
     const renderTable = () => {
         tbody.innerHTML = "";
@@ -7306,6 +7326,13 @@ let actionBtns = `
     <button class="secondary" onclick="resetUserName('${uid}')" style="padding:4px 8px; font-size:10px; margin-right:2px;" title="Reset Name"><i class="fas fa-eraser"></i></button>
     <button class="warning" onclick="resetUserFace('${uid}')" style="padding:4px 8px; font-size:10px; margin-right:2px;" title="Reset Face ID"><i class="fas fa-user-slash"></i></button>
 `;
+            const targetIsAdmin = isUserAdmin(uid, u);
+            if (!isSelf && !targetIsAdmin) {
+                actionBtns += `<button class="success" onclick="window.promoteUserToAdmin('${uid}')" style="padding:5px 9px;font-size:10px;margin:2px;" title="Grant administrator access"><i class="fas fa-user-shield"></i> MAKE ADMIN</button>`;
+            } else if (!isSelf && targetIsAdmin) {
+                const voteCount = Object.keys(localRemovalRequests[uid]?.votes || {}).length;
+                actionBtns += `<button class="danger" onclick="window.voteToRemoveAdmin('${uid}')" style="padding:5px 9px;font-size:10px;margin:2px;" title="Two different administrators must approve removal"><i class="fas fa-user-minus"></i> REMOVE ADMIN (${voteCount}/2)</button>`;
+            }
           // ADD THE DELETE BUTTON LOGIC HERE
             if (!isSelf) {
                 actionBtns += `
@@ -7339,6 +7366,7 @@ let actionBtns = `
                             ${isSelf ? '<span style="font-size:9px; background:#e2e8f0; padding:2px 4px; border-radius:3px;">YOU</span>' : ''}
                         </div>
                         <div style="font-size:10px; color:#64748b;">${u.email}</div>
+                        ${targetIsAdmin ? '<div style="display:inline-block;margin-top:4px;background:#dbeafe;color:#1e40af;padding:2px 7px;border-radius:10px;font-size:9px;font-weight:900;">ADMINISTRATOR</div>' : ''}
                         ${isBanned ? '<div style="color:red; font-size:9px; font-weight:bold;">⛔ ACCESS REVOKED</div>' : ''}
                     </td>
                     <td style="vertical-align:middle;">${statusBadge}</td>
@@ -7377,6 +7405,15 @@ let actionBtns = `
         renderTable();
     });
     
+    onValue(projectAwareRef("admins"), snap => {
+        localAdmins = snap.exists() ? (snap.val() || {}) : {};
+        renderTable();
+    });
+    onValue(projectAwareRef("adminRemovalRequests"), snap => {
+        localRemovalRequests = snap.exists() ? (snap.val() || {}) : {};
+        renderTable();
+    });
+
     // 3. PERIODIC RE-RENDER (To keep "Time Ago" or "Offline" text accurate)
     window.adminRenderInterval = setInterval(renderTable, 30000); 
 };
@@ -7417,21 +7454,77 @@ window.filterStationData = () => {
         }
     });
 };
+// Dynamic administrator roles: one active admin can promote; two distinct active admins remove.
+window.promoteUserToAdmin = async (targetUid) => {
+    if (!isAdmin || !currentUser?.uid) return alert("Administrator access required.");
+    if (!targetUid || targetUid === currentUser.uid) return alert("Choose another user.");
+    if (!confirm("Grant administrator access to this user?")) return;
+    try {
+        await set(projectAwareRef(`admins/${targetUid}`), {
+            active: true, role: "admin", grantedAt: Date.now(),
+            grantedBy: currentUser.uid, grantedByEmail: currentUser.email || ""
+        });
+        await update(projectAwareRef(`users/${targetUid}`), { adminRoleGrantedAt: Date.now() });
+        alert("Administrator access granted.");
+        window.loadAdminPanel?.();
+    } catch (err) {
+        console.error("Admin promotion failed:", err);
+        alert("Could not promote user. Check Firebase rules: " + (err?.message || err));
+    }
+};
+
+window.voteToRemoveAdmin = async (targetUid) => {
+    if (!isAdmin || !currentUser?.uid) return alert("Administrator access required.");
+    if (!targetUid || targetUid === currentUser.uid) return alert("You cannot vote to remove your own administrator access.");
+    if (!confirm("Cast your vote? A second different administrator must also approve.")) return;
+    const requestRef = projectAwareRef(`adminRemovalRequests/${targetUid}`);
+    try {
+        const result = await runTransaction(requestRef, current => {
+            const record = current || { votes: {}, status: "PENDING" };
+            if (record.status === "COMPLETED") return;
+            record.votes = record.votes || {};
+            record.votes[currentUser.uid] = {
+                uid: currentUser.uid, email: currentUser.email || "", votedAt: Date.now()
+            };
+            record.targetUid = targetUid;
+            record.status = Object.keys(record.votes).length >= 2 ? "APPROVED" : "PENDING";
+            return record;
+        }, { applyLocally: false });
+        if (!result.committed) return alert("Vote was not committed. Refresh and retry.");
+        const request = result.snapshot.val() || {};
+        const votes = Object.keys(request.votes || {}).length;
+        if (votes >= 2 && request.status === "APPROVED") {
+            await set(projectAwareRef(`admins/${targetUid}`), {
+                active: false, role: "admin", removedAt: Date.now(),
+                removedBy: Object.keys(request.votes || {}),
+                removalReason: "Approved by two distinct administrators"
+            });
+            await update(requestRef, { status: "COMPLETED", completedAt: Date.now() });
+            alert("Administrator access removed after two distinct approvals.");
+        } else {
+            alert(`Vote recorded (${votes}/2). A second different administrator must approve.`);
+        }
+        window.loadAdminPanel?.();
+    } catch (err) {
+        console.error("Admin removal vote failed:", err);
+        alert("Could not record vote. Check Firebase rules: " + (err?.message || err));
+    }
+};
+
 // List of allowed admin emails (LOWERCASE)
-  function checkAdminStatus() {
-    const ADMINS = ["soham@metro.project", "hodee@metro.project", "dsen@metro.project", "sujoy@metro.project"];
-    
-    if (currentUser && ADMINS.includes(currentUser.email.toLowerCase())) {
-        isAdmin = true;
-        // Force the tab button to show
-        const btnAdmin = document.getElementById("btnAdmin");
-        const badge = document.getElementById("adminBadge");
-        if(btnAdmin) btnAdmin.classList.remove("hidden");
-        if(badge) badge.classList.remove("hidden");
-        console.log("✅ Admin Mode Active for:", currentUser.email);
-    } else {
-        isAdmin = false;
-        console.log("👤 User Mode Active for:", currentUser.email);
+  async function checkAdminStatus() {
+    if (!currentUser) { isAdmin = false; return; }
+    try {
+        const roleSnap = await get(projectAwareRef(`admins/${currentUser.uid}`));
+        const role = roleSnap.exists() ? roleSnap.val() : null;
+        isAdmin = role && typeof role.active === "boolean"
+            ? role.active
+            : ADMIN_EMAILS.includes(String(currentUser.email || "").toLowerCase());
+        document.getElementById("btnAdmin")?.classList.toggle("hidden", !isAdmin);
+        document.getElementById("adminBadge")?.classList.toggle("hidden", !isAdmin);
+    } catch (err) {
+        console.error("Admin role check failed:", err);
+        isAdmin = ADMIN_EMAILS.includes(String(currentUser.email || "").toLowerCase());
     }
 }
 function handleFail() {
@@ -10103,6 +10196,23 @@ window.triggerAdminBypass = () => {
 };
 
 // Update your existing verifyOTP function or replace it with this smarter version
+// The login link uses inline onclick="triggerBypass()".
+window.triggerBypass = () => {
+    const modal = document.getElementById("faceModal");
+    const video = document.getElementById("videoContainer");
+    const controls = document.getElementById("camControls");
+    const otp = document.getElementById("otpUI");
+    if (!modal || !otp) return alert("PIN bypass screen is unavailable. Please refresh.");
+    if (typeof stopCamera === "function") stopCamera();
+    modal.classList.remove("hidden");
+    video?.classList.add("hidden");
+    controls?.classList.add("hidden");
+    otp.classList.remove("hidden");
+    const input = document.getElementById("otpInput");
+    if (input) { input.value = ""; input.focus(); }
+    if (typeof updateStatus === "function") updateStatus("Enter the current Master PIN to continue.", "#fbbf24");
+};
+
 window.verifyOTP = async () => {
     const input = document.getElementById("otpInput").value;
     
