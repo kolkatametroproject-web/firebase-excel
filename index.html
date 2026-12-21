@@ -7458,11 +7458,23 @@ window.filterStationData = () => {
 window.promoteUserToAdmin = async (targetUid) => {
     if (!isAdmin || !currentUser?.uid) return alert("Administrator access required.");
     if (!targetUid || targetUid === currentUser.uid) return alert("Choose another user.");
-    if (!confirm("Grant administrator access to this user?")) return;
+    // Ask the payment classification at the same time as administrator selection.
+    const payableChoice = prompt(
+        "Should this administrator be included in the Payment module as a payable member?\n\nType YES or NO.",
+        "NO"
+    );
+    if (payableChoice === null) return;
+    const payableInPayment = String(payableChoice).trim().toUpperCase();
+    if (!["YES", "NO"].includes(payableInPayment)) {
+        alert("Please type YES or NO. Administrator was not added.");
+        return;
+    }
+    if (!confirm(`Grant administrator access?\nPayment payable: ${payableInPayment}`)) return;
     try {
         await set(projectAwareRef(`admins/${targetUid}`), {
-            active: true, role: "admin", grantedAt: Date.now(),
-            grantedBy: currentUser.uid, grantedByEmail: currentUser.email || ""
+            active: true, role: "admin", payableInPayment: payableInPayment === "YES",
+            grantedAt: Date.now(), grantedBy: currentUser.uid,
+            grantedByEmail: currentUser.email || ""
         });
         await update(projectAwareRef(`users/${targetUid}`), { adminRoleGrantedAt: Date.now() });
         alert("Administrator access granted.");
@@ -18918,20 +18930,33 @@ const mrpspSafe = s => String(s ?? "").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"
 const mrpspUserEmail = u => u?.personalEmail1 || "";
 const mrpspIsProjectHeadPayable = u => {
   if(!u) return false;
-  // Project Head account remains payable even though it is also in the Admin allowlist.
-  if(String(u.email||"").toLowerCase() === "soham@metro.project") return true;
-  if(u.isProjectHead === true || u.projectHead === true) return true;
-  const roleText = [u.role,u.userRole,u.designation,u.position,u.title,u.projectRole,u.departmentRole]
-    .filter(Boolean).join(" ").toLowerCase().replace(/[_-]+/g," ");
-  return /(^|\b)(ph|project head)(\b|$)/i.test(roleText);
+  // Backward compatibility for the previously configured payable Project Head.
+  return String(u.email||"").trim().toLowerCase() === "soham@metro.project";
 };
+const mrpspIsAdminForPayment = (uid, u) => {
+  const roleRecord = mrpspPaymentCache.admins?.[uid];
+  if (roleRecord && typeof roleRecord.active === "boolean") {
+    return roleRecord.active;
+  }
+  const email = String(u?.email || "").trim().toLowerCase();
+  const legacyAdmin = Array.isArray(ADMIN_EMAILS) &&
+    ADMIN_EMAILS.some(e => String(e).trim().toLowerCase() === email);
+  const roleText = [u?.role,u?.userRole,u?.designation,u?.position,u?.title,u?.projectRole,u?.departmentRole]
+    .filter(Boolean).join(" ").toLowerCase().replace(/[_-]+/g," ");
+  return legacyAdmin || u?.isAdmin === true || /(^|\\b)admin(istrator)?(\\b|$)/i.test(roleText);
+};
+
 const mrpspStudentUsers = () => Object.entries(mrpspPaymentCache.users||{})
   .filter(([uid,u]) => {
-    // Include every active student account, even when no email is recorded.
-    // Exclude banned accounts and administrative accounts, except the payable Project Head.
     if(!u || u.banned === true) return false;
-    const email=String(u.email||"").toLowerCase();
-    return !ADMIN_EMAILS.some(e=>e.toLowerCase()===email) || mrpspIsProjectHeadPayable(u);
+    const adminRecord = mrpspPaymentCache.admins?.[uid];
+    // Admins are payable only when the explicit choice was YES during promotion.
+    // Older records without this field retain the legacy Soham exception.
+    if (mrpspIsAdminForPayment(uid, u)) {
+      if (typeof adminRecord?.payableInPayment === "boolean") return adminRecord.payableInPayment;
+      return mrpspIsProjectHeadPayable(u);
+    }
+    return true;
   })
   .map(([uid,u])=>({uid,...u}))
   .sort((a,b)=>String(a.name||a.email).localeCompare(String(b.name||b.email)));
@@ -19130,12 +19155,14 @@ window.mrpspSendPaymentEmail = async function(to, name, subject, payment, extra)
 window.mrpspLoadMemberPaymentDashboard = async function(mode){
   if(!auth.currentUser)return;
   try{
-    const [u,f,r,e,rf] = await Promise.all([
+    const [u,f,r,e,rf,a] = await Promise.all([
       get(projectAwareRef("users")),get(projectAwareRef("finance")),get(ref(db,"eoffice_requests")),
       get(projectAwareRef(`${MRPSP_MEMBER_PAYMENT_PATH}/exemptions`)),
-      get(projectAwareRef(`${MRPSP_MEMBER_PAYMENT_PATH}/refunds`))
+      get(projectAwareRef(`${MRPSP_MEMBER_PAYMENT_PATH}/refunds`)),
+      get(projectAwareRef("admins"))
     ]);
     mrpspPaymentCache.users=u.exists()?u.val():{};
+    mrpspPaymentCache.admins=a.exists()?a.val():{};
     mrpspPaymentCache.finance=f.exists()?f.val():{};
     mrpspPaymentCache.requests=r.exists()?r.val():{};
     mrpspPaymentCache.exemptions=e.exists()?e.val():{};
