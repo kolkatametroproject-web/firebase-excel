@@ -9483,7 +9483,79 @@ window.printAssetTag = () => {
     win.document.write('<style>body{text-align:center;font-family:sans-serif;padding:20px;} img{max-width:100%;}</style>');
     win.document.write('</head><body>');
     win.document.write(printContent);
-    win.document.write('\n\n</body></html>');
+    win.document.write('\n\n
+
+<!-- FINAL WORKFLOW OVERRIDE: bill approval -> Asset Tracking QR -> final PH e-signature -->
+<script>
+(function(){
+  const refFM = path => window.projectAwareRef(path);
+  const updateFM = (...args) => window.fmFirebase.update(...args);
+
+  // After PH approves the bill, move to QR verification, not directly to final signature.
+  window.fmVerifyPurchaseBill = async function(caseId, approved){
+    const c = window.fmCurrentCase || {};
+    const comment = (document.getElementById('fmActionComment')?.value || '').trim();
+    if(!approved && !comment) return alert('A rejection reason is mandatory.');
+    if(approved && (!c.billProof || !c.invoiceNo || !(Number(c.actualBillAmount)>0)))
+      return alert('Cannot approve: invoice number, bill amount and original bill are mandatory.');
+    try{
+      let signature = null;
+      if(approved) signature = await window.fmSigned('PH purchase bill verification');
+      await updateFM(refFM(`fund_workflows/${caseId}`), approved ? {
+        status:'INVENTORY VERIFICATION PENDING',
+        billVerified:true,
+        billVerifiedAt:Date.now(),
+        billVerifiedBy:signature.name,
+        billVerificationSignature:signature,
+        qrVerifiedAssets:null,
+        qrVerifiedAt:null,
+        qrDebitRecorded:false
+      } : {
+        status:'PURCHASE DOCUMENT PENDING',
+        billVerified:false,
+        billProof:null,
+        billType:null
+      });
+      await window.fmLogAudit(caseId, approved ? 'Purchase bill approved; Asset Tracking QR verification required next' : 'Purchase bill rejected; resubmission required', comment);
+      alert(approved ? 'Bill approved. Now scan and match the Asset Tracking QR code(s). Final PH e-signature will appear only after QR verification.' : 'Bill rejected. Please upload the corrected bill.');
+      await window.fmOpenCase(caseId);
+    }catch(e){ alert('Bill review failed: '+(e.message||e)); }
+  };
+
+  // Render the QR scanner immediately after bill approval, for the case operator/PH/Admin.
+  const previousOpenCase = window.fmOpenCase;
+  window.fmOpenCase = async function(caseId){
+    await previousOpenCase.call(this,caseId);
+    const c = window.fmCurrentCase || {};
+    const area = document.getElementById('fmCaseActionArea');
+    if(!area) return;
+    if(c.status === 'INVENTORY VERIFICATION PENDING' && c.billVerified){
+      area.innerHTML = `
+        <section style="background:#eff6ff;padding:18px;border:1px solid #93c5fd;border-radius:10px;">
+          <h4 style="margin:0 0 8px;color:#1d4ed8;">Asset Tracking QR Verification</h4>
+          <p style="font-size:13px;color:#334155;">Purchase bill approved. Scan the QR code(s) issued by Asset Tracking. The registered amount will be fetched from the database and debited automatically after matching.</p>
+          <button type="button" class="warning" style="width:100%;padding:13px;font-weight:900;" onclick="window.startFmBatchScan()">▦ START ASSET QR SCANNING</button>
+          <div id="fmBatchTableContainer" style="display:none;margin-top:16px;border:1px solid #cbd5e1;border-radius:6px;overflow:hidden;">
+            <table style="width:100%;border-collapse:collapse;background:white;font-size:12px;">
+              <thead style="background:#e2e8f0;"><tr><th style="padding:10px;text-align:center;"><input type="checkbox" onclick="window.fmToggleAllScans(this)"></th><th style="padding:10px;text-align:left;">Tag ID</th><th style="padding:10px;text-align:left;">Asset Name</th><th style="padding:10px;text-align:center;">Cycle</th></tr></thead>
+              <tbody id="fmBatchScanBody"></tbody>
+            </table>
+          </div>
+          <button id="fmBtnFinalize" type="button" onclick="window.fmAttemptClosure('${caseId}')" class="success" style="width:100%;margin-top:16px;padding:13px;font-weight:900;opacity:.5;cursor:not-allowed;" disabled>VERIFY MATCHED QR TAGS & CONTINUE</button>
+        </section>`;
+    } else if(c.status === 'FINAL PH SIGNATURE PENDING'){
+      area.innerHTML = `
+        <section style="background:#ecfdf5;padding:18px;border:1px solid #86efac;border-radius:10px;">
+          <h4 style="margin:0 0 8px;color:#166534;">Final Consolidated PH E-Signature</h4>
+          <p style="font-size:13px;color:#334155;">Bill approval and Asset Tracking QR verification are complete. Complete one final e-signature using the existing drawn signature, face verification, or Admin PIN method.</p>
+          <button type="button" class="success" style="width:100%;padding:13px;font-weight:900;" onclick="window.fmFinalSignAndClose('${caseId}')">FINAL E-SIGN & CLOSE CASE REVIEW</button>
+        </section>`;
+    }
+  };
+})();
+</script>
+
+</body></html>');
     win.document.close();
     win.focus();
     setTimeout(() => { win.print(); win.close(); }, 500);
