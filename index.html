@@ -3393,7 +3393,6 @@ img, video, canvas {
             <div><label style="font-size:11px; font-weight:bold;">Required By Date</label><input type="date" id="fmReqDate"></div>
         </div>
         <div><label style="font-size:11px; font-weight:bold;">Purpose / Justification</label><textarea id="fmPurpose" rows="2" placeholder="Why are these funds required?"></textarea></div>
-        <div style="margin-top:12px;"><label style="font-size:11px;font-weight:bold;">Original Application / Supporting Request (PDF or image)</label><input type="file" id="fmOriginalApplicationUpload" accept="application/pdf,image/*"><small style="color:#64748b">Optional attachment; retained with the case record.</small></div>
 
         <h4 style="margin-top: 25px; color: var(--metro-blue); border-bottom: 2px solid #eee; padding-bottom: 10px;">Requirement List</h4>
         
@@ -7459,11 +7458,23 @@ window.filterStationData = () => {
 window.promoteUserToAdmin = async (targetUid) => {
     if (!isAdmin || !currentUser?.uid) return alert("Administrator access required.");
     if (!targetUid || targetUid === currentUser.uid) return alert("Choose another user.");
-    if (!confirm("Grant administrator access to this user?")) return;
+    // Ask the payment classification at the same time as administrator selection.
+    const payableChoice = prompt(
+        "Should this administrator be included in the Payment module as a payable member?\n\nType YES or NO.",
+        "NO"
+    );
+    if (payableChoice === null) return;
+    const payableInPayment = String(payableChoice).trim().toUpperCase();
+    if (!["YES", "NO"].includes(payableInPayment)) {
+        alert("Please type YES or NO. Administrator was not added.");
+        return;
+    }
+    if (!confirm(`Grant administrator access?\nPayment payable: ${payableInPayment}`)) return;
     try {
         await set(projectAwareRef(`admins/${targetUid}`), {
-            active: true, role: "admin", grantedAt: Date.now(),
-            grantedBy: currentUser.uid, grantedByEmail: currentUser.email || ""
+            active: true, role: "admin", payableInPayment: payableInPayment === "YES",
+            grantedAt: Date.now(), grantedBy: currentUser.uid,
+            grantedByEmail: currentUser.email || ""
         });
         await update(projectAwareRef(`users/${targetUid}`), { adminRoleGrantedAt: Date.now() });
         alert("Administrator access granted.");
@@ -13400,7 +13411,6 @@ window.fmOpenNewRequest = () => {
     window.fmCart = [];
     document.getElementById("fmPurpose").value = "";
     document.getElementById("fmQrUpload").value = "";
-    if(document.getElementById("fmOriginalApplicationUpload")) document.getElementById("fmOriginalApplicationUpload").value = "";
     window.fmRenderCart();
     window.fmShowView('new');
 };
@@ -13421,8 +13431,50 @@ window.fmAddToCart = () => {
     window.fmRenderCart();
 };
 // NEW: Officer verifies the bill and auto-downloads it
-// Enhanced bill-verification handler is installed in the Office Fund Workflow extension below.
-window.fmVerifyPurchaseBill = async () => alert("Use the signed Office Fund bill-verification workflow.");
+window.fmVerifyPurchaseBill = async (caseId, isApproved) => {
+    const comment = document.getElementById("fmActionComment")?.value.trim() || "";
+    
+    if (!isApproved && !comment) {
+        return alert("⚠️ Rejection reason is mandatory if you are denying the purchase bill.");
+    }
+
+    const nextStatus = isApproved ? "FINAL PH SIGNATURE PENDING" : "PURCHASE DOCUMENT PENDING";
+    const actionLogText = isApproved ? "Purchase Bill Verified; awaiting final consolidated PH signature" : "Purchase Bill Rejected - Re-upload Required";
+
+    try {
+        // Auto-download the bill with CORRECT EXTENSION (PDF/JPG)
+        if (isApproved && window.fmCurrentCase && window.fmCurrentCase.billProof) {
+            const isPdf = window.fmCurrentCase.billType ? window.fmCurrentCase.billType.includes("pdf") : window.fmCurrentCase.billProof.startsWith("data:application/pdf");
+            const ext = isPdf ? "pdf" : "jpg";
+
+            const link = document.createElement('a');
+            link.href = window.fmCurrentCase.billProof;
+            link.download = `Purchase_Bill_${caseId}.${ext}`;
+            document.body.appendChild(link);
+            link.click();
+            document.body.removeChild(link);
+        }
+
+        const updatePayload = {
+            status: nextStatus,
+            billVerified: isApproved
+        };
+
+        // If rejected, wipe the bad bill so the student can re-upload
+        if (!isApproved) {
+            updatePayload.billProof = null;
+            updatePayload.billType = null;
+        }
+
+        await update(projectAwareRef( `fund_workflows/${caseId}`), updatePayload);
+        await window.fmLogAudit(caseId, actionLogText, comment);
+        
+        alert(isApproved ? "✅ Bill verified. The case is awaiting one final consolidated PH e-signature." : "⚠️ Bill rejected. Student must re-upload the bill.");
+        window.fmOpenCase(caseId);
+    } catch (e) {
+        alert("Action failed: " + e.message);
+    }
+};
 window.fmRenderCart = () => {
     const container = document.getElementById("fm-cart-container");
     let total = 0;
@@ -13479,9 +13531,7 @@ window.fmSubmitRequest = async () => {
     if(window.fmCart.length === 0) return alert("Add at least one requirement.");
     
     const qrFile = document.getElementById("fmQrUpload").files[0];
-    const originalApplicationFile = document.getElementById("fmOriginalApplicationUpload")?.files?.[0];
     if(!qrFile) return alert("Please upload the Payment QR code.");
-    if(originalApplicationFile && originalApplicationFile.size > 4*1024*1024) return alert("Original application must be under 4 MB.");
 
     const btn = document.activeElement;
     btn.innerText = "⏳ SUBMITTING...";
@@ -13491,7 +13541,6 @@ window.fmSubmitRequest = async () => {
         const reader = new FileReader();
         reader.onload = async (e) => {
             const qrBase64 = e.target.result;
-            const originalApplicationData = originalApplicationFile ? await new Promise((resolve,reject)=>{const r=new FileReader();r.onload=()=>resolve(r.result);r.onerror=reject;r.readAsDataURL(originalApplicationFile);}) : '';
             const caseId = generateCaseId();
             let totalAmt = window.fmCart.reduce((sum, it) => sum + it.amount, 0);
 
@@ -13506,7 +13555,6 @@ window.fmSubmitRequest = async () => {
                 items: window.fmCart,
                 totalAmount: totalAmt,
                 qrCode: qrBase64,
-                originalApplication: originalApplicationData ? {fileName:originalApplicationFile.name,fileType:originalApplicationFile.type,fileData:originalApplicationData,uploadedByUid:currentUser.uid,uploadedAt:Date.now()} : null,
                 status: "UNDER PROJECT HEAD REVIEW",
                 timestamp: Date.now() // FIX: Forces a clean integer to prevent sorting crash
             };
@@ -13589,10 +13637,7 @@ window.fmLoadDashboard = () => {
                     <td style="font-weight:900; color:var(--metro-red);">₹${(c.totalAmount || 0).toLocaleString('en-IN')}</td>
                     <td><span style="background:${color}20; color:${color}; padding:4px 8px; border-radius:4px; font-size:10px; font-weight:bold;">${c.status}</span></td>
                     <td>
-                        <div style="display:flex;gap:6px;align-items:center;justify-content:center;flex-wrap:wrap;">
-                            <button class="info" onclick="window.fmOpenCase('${c.caseId}')" style="padding:4px 10px; font-size:11px; font-weight:bold;">OPEN CASE</button>
-                            ${(typeof window.fmCanDeleteCase==='function' && window.fmCanDeleteCase()) ? `<button class="danger" onclick="window.fmDeleteCase('${c.caseId}')" style="padding:4px 10px;font-size:11px;font-weight:bold;background:#b91c1c;color:#fff;border:0;border-radius:5px;cursor:pointer;">🗑 DELETE</button>` : ''}
-                        </div>
+                        <button class="info" onclick="window.fmOpenCase('${c.caseId}')" style="padding:4px 10px; font-size:11px; font-weight:bold;">OPEN CASE</button>
                     </td>
                 </tr>`;
         });
@@ -13699,29 +13744,50 @@ window.fmOpenCase = async (caseId) => {
 
     // 1. PROJECT HEAD CONTROLS
     if ((isPH || window.isAdmin) && c.status === "UNDER PROJECT HEAD REVIEW") {
-        const allChecked = c.items.every(it => it.phStatus && it.phStatus !== "PENDING");
+        const allPassed = (c.items || []).length > 0 && c.items.every(it => it.phStatus === "PASSED");
         coreActions = `
             <div style="background:#fffbeb; padding:15px; border-radius:8px; border:1px solid #fde68a;">
                 <h4 style="margin:0 0 10px 0; color:#92400e;"><i class="fas fa-user-check"></i> Project Head Verification</h4>
-                <label style="font-size:11px; font-weight:bold;">Review Comments / Reason:</label>
-                <input id="fmActionComment" placeholder="Provide notes..." style="margin-bottom:10px; width:100%;">
-                <div style="display:flex; gap:10px;">
-                    <button onclick="window.fmAdvanceCase('${c.caseId}', 'PENDING HOD APPROVAL')" class="info" ${!allChecked ? 'disabled style="opacity:0.5; cursor:not-allowed;"' : ''}>✓ FORWARD TO HOD</button>
-                    <button onclick="window.fmAdvanceCase('${c.caseId}', 'PROJECT HEAD REJECTED')" class="danger">✕ REJECT REQUEST</button>
-                </div>
-                ${!allChecked ? '<p style="font-size:10px; color:#b91c1c; font-weight:bold; margin-top:8px;">* Mark all items as Pass or Fail above to unlock forward button.</p>' : ''}
+                <p style="font-size:12px;">Review every item. One consolidated PH e-signature is collected only after all items PASS.</p>
+                <label style="font-size:11px; font-weight:bold;">Review Comments:</label>
+                <input id="fmActionComment" placeholder="Review notes..." style="margin-bottom:10px; width:100%;">
+                <button onclick="window.fmAdvanceCase('${c.caseId}', 'QUOTATION PENDING')" class="info" style="width:100%;" ${!allPassed ? 'disabled style="opacity:0.5;cursor:not-allowed;"' : ''}>✓ ALL PASS · SIGN ONCE & CONTINUE TO QUOTATION</button>
+                <button onclick="window.fmAdvanceCase('${c.caseId}', 'PROJECT HEAD REJECTED')" class="danger" style="margin-top:8px;width:100%;">✕ REJECT REQUEST</button>
+                ${!allPassed ? '<p style="font-size:10px;color:#b91c1c;font-weight:bold;margin-top:8px;">Every item must be marked PASS. A single FAIL/PENDING blocks submission.</p>' : ''}
             </div>
         `;
     } 
-    // 2. HOD CONTROLS (Approval)
+    // 2. Applicant uploads one selected vendor and quotation after PH's consolidated PASS.
+    else if ((isApplicant || window.isAdmin) && c.status === "QUOTATION PENDING") {
+        coreActions = `
+            <div style="background:#eff6ff;padding:16px;border:1px solid #bfdbfe;border-radius:10px;">
+                <h4 style="margin:0 0 10px;color:#1d4ed8;">Single Selected Vendor & Quotation</h4>
+                <p style="font-size:12px;color:#475569;">Use one vendor for this case. All purchases and bills must refer to this vendor.</p>
+                <input id="fmVendorName" placeholder="Vendor / shop name" value="${(c.vendorName||'').replace(/"/g,'&quot;')}" style="margin-bottom:8px;">
+                <input id="fmVendorContact" placeholder="Contact person" value="${(c.vendorContact||'').replace(/"/g,'&quot;')}" style="margin-bottom:8px;">
+                <input id="fmVendorPhone" placeholder="Phone / email" value="${(c.vendorPhone||'').replace(/"/g,'&quot;')}" style="margin-bottom:8px;">
+                <input id="fmVendorAddress" placeholder="Vendor address" value="${(c.vendorAddress||'').replace(/"/g,'&quot;')}" style="margin-bottom:8px;">
+                <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+                    <input id="fmQuoteNo" placeholder="Quotation number" value="${(c.quoteNo||'').replace(/"/g,'&quot;')}">
+                    <input id="fmQuoteDate" type="date" value="${c.quoteDate||''}">
+                    <input id="fmQuoteAmount" type="number" min="0.01" step="0.01" placeholder="Quoted amount ₹" value="${c.quoteAmount||c.totalAmount||''}">
+                    <input id="fmQuoteFile" type="file" accept="application/pdf,image/*">
+                </div>
+                <button onclick="window.fmSubmitQuotation('${c.caseId}')" class="info" style="width:100%;margin-top:10px;font-weight:900;">SUBMIT QUOTATION TO HOD</button>
+            </div>`;
+    }
+    // 3. HOD CONTROLS (Approval)
     else if ((isHOD || window.isAdmin) && c.status === "PENDING HOD APPROVAL") {
         coreActions = `
             <div style="background:#f0f9ff; padding:15px; border-radius:8px; border:1px solid #bae6fd;">
                 <h4 style="margin:0 0 10px 0; color:#0369a1;"><i class="fas fa-stamp"></i> HOD Approval Desk</h4>
-                <label style="font-size:11px; font-weight:bold;">Administrative Remarks:</label>
-                <input id="fmActionComment" placeholder="Official remarks..." style="margin-bottom:10px; width:100%;">
-                <div style="display:flex; gap:10px;">
+                <p style="font-size:12px;"><b>Vendor:</b> ${c.vendorName||'Not recorded'}<br><b>Quotation:</b> ${c.quoteNo||'N/A'} · <b>Amount:</b> ₹${Number(c.quoteAmount||c.totalAmount||0).toLocaleString('en-IN')}</p>
+                ${c.quoteProof ? `<a href="${c.quoteProof}" target="_blank" download="Quotation_${c.caseId}">View / download submitted quotation</a>` : '<b style="color:#b91c1c;">Quotation file missing</b>'}
+                <label style="font-size:11px;font-weight:bold;display:block;margin-top:10px;">Administrative Remarks:</label>
+                <input id="fmActionComment" placeholder="Official remarks..." style="margin-bottom:10px;width:100%;">
+                <div style="display:flex;gap:10px;flex-wrap:wrap;">
                     <button onclick="window.fmAdvanceCase('${c.caseId}', 'PAYMENT PENDING')" class="success">APPROVE FUND SANCTION</button>
+                    <button onclick="window.fmAdvanceCase('${c.caseId}', 'QUOTATION PENDING')" class="warning">REDO / REVISE QUOTATION</button>
                     <button onclick="window.fmAdvanceCase('${c.caseId}', 'HOD REJECTED')" class="danger">REJECT</button>
                 </div>
             </div>
@@ -13732,13 +13798,27 @@ window.fmOpenCase = async (caseId) => {
         coreActions = `
             <div style="background:#fdf2f8; padding:15px; border-radius:8px; border:1px solid #fbcfe8;">
                 <h4 style="margin:0 0 10px 0; color:#9d174d;"><i class="fas fa-hand-holding-usd"></i> Fund Disbursement & Release</h4>
-                <p style="font-size:11px; color:#64748b; margin-bottom:10px;">Record the case funding transfer reference. Actual purchase expenditure is debited once per approved invoice in the purchase register.</p>
-                <label style="font-size:11px; font-weight:bold;">Transaction Reference / UPI Ref (Last 5 digits minimum):</label>
-                <input id="fmTxnId" placeholder="e.g. UPI-94821 / TXN84920" style="margin-bottom:10px; width:100%; font-family:monospace; font-weight:bold;">
-                <button onclick="window.fmRecordPayment('${c.caseId}')" class="success" style="width:100%; font-weight:900;">RECORD CASE FUND TRANSFER</button>
+                <p style="font-size:11px; color:#64748b; margin-bottom:10px;">Scan student QR above, execute transfer, and log the transaction details.</p>
+                <label style="font-size:11px;font-weight:bold;">Mode of payment:</label>
+                <select id="fmPaymentMode" style="margin-bottom:8px;width:100%;"><option value="UPI">UPI</option><option value="NEFT">NEFT</option><option value="IMPS">IMPS</option><option value="RTGS">RTGS</option><option value="Cash">Cash</option><option value="Cheque">Cheque</option></select>
+                <label style="font-size:11px;font-weight:bold;">UTR / UPI reference last 5 digits:</label>
+                <input id="fmTxnId" maxlength="5" inputmode="numeric" placeholder="Last 5 digits" style="margin-bottom:10px;width:100%;font-family:monospace;font-weight:bold;">
+                <button onclick="window.fmRecordPayment('${c.caseId}')" class="success" style="width:100%;font-weight:900;">RECORD PAYMENT & SEND TO PH RECEIPT CONFIRMATION</button>
             </div>
         `;
     } 
+    // PH confirms that the sanctioned amount has actually reached the project receiving account.
+    else if ((isPH || window.isAdmin) && c.status === "PH RECEIPT CONFIRMATION PENDING") {
+        coreActions = `
+            <div style="background:#ecfdf5;padding:16px;border:1px solid #a7f3d0;border-radius:10px;">
+                <h4 style="color:#065f46;margin-top:0;">PH Terminal · Confirm Receipt of Funds</h4>
+                <p>Sanctioned amount: <b>₹${Number(c.quoteAmount||c.totalAmount||0).toLocaleString('en-IN')}</b><br>HOD payment mode: <b>${c.paymentMode||'N/A'}</b><br>HOD UTR last 5: <b>${c.txnLast5||'N/A'}</b></p>
+                <label>Enter receiving account UPI/UTR last 5 digits</label>
+                <input id="fmReceiptLast5" maxlength="5" inputmode="numeric" placeholder="Last 5 digits">
+                <button onclick="window.fmConfirmReceipt('${c.caseId}')" class="success" style="width:100%;margin-top:10px;">MATCH, E-SIGN & CREDIT PROJECT FUNDS</button>
+            </div>`;
+    }
+
     // 4. NEW: BILL VERIFICATION (PH & HOD)
     // 4. NEW: BILL VERIFICATION (PH & HOD)
     else if ((isPH || isHOD || window.isAdmin) && c.status === "PENDING BILL VERIFICATION") {
@@ -13786,6 +13866,17 @@ window.fmOpenCase = async (caseId) => {
             </div>
         `;
     }
+    // Final consolidated PH signature after all QR records and purchase bill are verified.
+    else if ((isPH || window.isAdmin) && c.status === "FINAL PH SIGNATURE PENDING") {
+        coreActions = `
+            <div style="background:#ecfdf5;padding:16px;border:1px solid #a7f3d0;border-radius:10px;">
+                <h4 style="color:#065f46;">Final Consolidated PH E-Signature</h4>
+                <p>All item reviews, QR verification and purchase bill verification are complete. Sign once to complete the case review.</p>
+                <input id="fmFinalSignName" placeholder="Type your full registered name as e-signature">
+                <button onclick="window.fmFinalSignAndClose('${c.caseId}')" class="success" style="width:100%;margin-top:10px;">FINAL E-SIGN & CLOSE REVIEW</button>
+            </div>`;
+    }
+
     // 5. STUDENT CONTROLS
     else if (isApplicant || window.isAdmin) {
         if (c.status === "PURCHASE DOCUMENT PENDING") {
@@ -13836,7 +13927,7 @@ window.fmOpenCase = async (caseId) => {
             coreActions = `
                 <div style="background:#f8fafc; padding:15px; border-radius:8px; border:1px solid #cbd5e1;">
                     <h4 style="margin:0 0 10px 0; color:var(--metro-blue);"><i class="fas fa-barcode"></i> Inventory Inward Verification</h4>
-                    <p style="font-size:11px; color:#64748b;">Register items in the Asset Tracking tab first. Click below to start continuous scanning.</p>
+                    <p style="font-size:11px;color:#64748b;">First scan and verify every purchased asset QR. After successful verification, the system will unlock the mandatory purchase bill upload step.</p>
                     
                     <button onclick="window.startFmBatchScan()" class="warning" style="width:100%; padding:15px; font-weight:bold; font-size:14px;">
                         <i class="fas fa-qrcode"></i> START BATCH SCANNING
@@ -13857,7 +13948,7 @@ window.fmOpenCase = async (caseId) => {
                     </div>
 
                     <button id="fmBtnFinalize" onclick="window.fmAttemptClosure('${c.caseId}')" class="success" style="width:100%; margin-top:20px; font-weight:900; font-size:14px; opacity:0.5; cursor:not-allowed;" disabled>
-                        FINALIZE CASE CLOSURE
+                        VERIFY QR TAGS & CONTINUE TO BILL UPLOAD
                     </button>
                 </div>
             `;
@@ -13875,7 +13966,7 @@ window.fmOpenCase = async (caseId) => {
     // Admin/PH Delete Button attached universally at the bottom
     let deleteBtnHtml = "";
     if (isPH || window.isAdmin) {
-        deleteBtnHtml = `<button onclick="window.fmDeleteCase('${c.caseId}')" class="danger" style="width:100%; margin-top:15px; padding:12px; font-weight:bold; background:#991b1b; color:white; border-radius:6px; border:none; cursor:pointer;"><i class="fas fa-shield-alt"></i> REQUEST AUTHORISED CASE DELETION</button>`;
+        deleteBtnHtml = `<button onclick="window.fmDeleteCase('${c.caseId}')" class="danger" style="width:100%; margin-top:15px; padding:12px; font-weight:bold; background:#991b1b; color:white; border-radius:6px; border:none; cursor:pointer;"><i class="fas fa-trash"></i> PERMANENTLY DELETE CASE</button>`;
     }
 
     actionArea.innerHTML = coreActions + deleteBtnHtml;
@@ -13887,8 +13978,17 @@ window.fmPHItemJudge = async (caseId, itemIndex, judgeStatus) => {
     await update(projectAwareRef( `fund_workflows/${caseId}/items/${itemIndex}`), { phStatus: judgeStatus });
     window.fmOpenCase(caseId); 
 };
-// Case deletion is routed through the authorised, evidence-preserving process below.
-window.fmDeleteCase = async () => alert("Use the authorised case-deletion request workflow. Evidence is retained.");
+window.fmDeleteCase = async (caseId) => {
+    if (!confirm(`⚠️ CRITICAL: PERMANENTLY DELETE CASE ${caseId}?\n\nThis action cannot be undone and will erase the entire audit trail.`)) return;
+    
+    try {
+        await remove(projectAwareRef( `fund_workflows/${caseId}`));
+        alert("✅ Case deleted successfully.");
+        window.fmShowView('dashboard');
+    } catch(e) {
+        alert("Delete failed: " + e.message);
+    }
+};
 window.fmAdvanceCase = async (caseId, newStatus) => {
     const comment = document.getElementById("fmActionComment")?.value || "";
     if (newStatus.includes("REJECTED") && !comment) return alert("Rejection reason is mandatory.");
@@ -13900,8 +14000,55 @@ window.fmAdvanceCase = async (caseId, newStatus) => {
     window.fmOpenCase(caseId);
 };
 
-// Enhanced case funding transfer handler is installed in the Office Fund Workflow extension below.
-window.fmRecordPayment = async () => alert("Use the signed Office Fund transfer workflow.");
+window.fmRecordPayment = async (caseId) => {
+    const txn = document.getElementById("fmTxnId")?.value.trim();
+    if(!txn) return alert("Transaction ID / Reference Number is required.");
+
+    const btn = document.activeElement;
+    if(btn) {
+        btn.innerText = "⏳ Processing Disbursement...";
+        btn.disabled = true;
+    }
+
+    try {
+        const updaterName = (currentUser && (currentUser.name || currentUser.email)) ? currentUser.name || currentUser.email : "Authorized Officer";
+        
+        // 1. Advance Case and securely clear the QR Code from database
+        await update(projectAwareRef( `fund_workflows/${caseId}`), { 
+            status: "PURCHASE DOCUMENT PENDING", 
+            txnRef: txn,
+            qrCode: null 
+        });
+
+        // 2. Append to Audit Trail
+        await window.fmLogAudit(caseId, "Payment Completed & Funds Disbursed", `Disbursed by ${updaterName}. Ref/Txn ID: ${txn}`);
+
+        // 3. Attempt ledger update with graceful error handling
+        try {
+            await push(projectAwareRef( "finance"), {
+                type: "DEBIT",
+                amount: parseFloat(window.fmCurrentCase?.totalAmount || 0),
+                desc: `Project Fund: ${window.fmCurrentCase?.project || 'Metro Safety'} [${caseId}]`,
+                status: "Approved",
+                mode: `Txn: ${txn}`,
+                by: updaterName,
+                timestamp: Date.now()
+            });
+        } catch (finErr) {
+            console.warn("Notice: Primary case updated, but finance ledger sync encountered rule constraints:", finErr.message);
+        }
+
+        alert("✅ Payment Recorded Successfully!\nFunds marked as released and student QR securely cleared.");
+        window.fmOpenCase(caseId);
+    } catch(e) {
+        console.error("Disbursement Error:", e);
+        alert("Payment update failed: " + e.message);
+        if(btn) {
+            btn.innerText = "RELEASE FUNDS & MARK PAID";
+            btn.disabled = false;
+        }
+    }
+};
 
 window.fmSubmitProof = async (caseId) => {
     const fileInput = document.getElementById("fmBillUpload");
@@ -14262,250 +14409,6 @@ window.fmAttemptClosure = async (caseId) => {
         btn.innerText = "FINALIZE CASE CLOSURE";
     }
 };
-// ================================================
-// MRPSP OFFICE FUND WORKFLOW EXTENSION
-// Uses the existing projectAwareRef('fund_workflows') and ('finance') paths.
-// No Firebase configuration, authentication, or permission changes are made.
-// ================================================
-(function installOfficeFundWorkflowExtension(){
-  const money = n => Number.isFinite(Number(n)) ? Number(n) : 0;
-  const esc = v => String(v ?? '').replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
-  const stamp = () => Date.now();
-  const userUid = () => auth.currentUser?.uid || currentUser?.uid || '';
-  const userName = () => currentUser?.name || auth.currentUser?.displayName || auth.currentUser?.email || 'Authenticated User';
-  const userEmail = () => (auth.currentUser?.email || currentUser?.email || '').toLowerCase();
-  const isPH = () => (window.PH_EMAILS || []).some(e => String(e).toLowerCase() === userEmail());
-  const isHOD = () => (window.HOD_EMAILS || []).some(e => String(e).toLowerCase() === userEmail());
-  const isOfficeAdmin = () => isAdmin === true || window.isAdmin === true;
-  const canApprove = () => isOfficeAdmin() || isPH() || isHOD();
-  const caseRef = id => projectAwareRef(`fund_workflows/${id}`);
-  const ledgerRef = () => projectAwareRef('finance');
-  const fileToDataUrl = file => new Promise((resolve,reject)=>{ const r=new FileReader(); r.onload=()=>resolve(r.result); r.onerror=reject; r.readAsDataURL(file); });
-  const addAudit = async (id, action, comment, extra={}) => push(projectAwareRef(`fund_workflows/${id}/audit`), {action,comment,by:userName(),uid:userUid(),timestamp:stamp(),...extra});
-  const readCase = async id => { const s=await get(caseRef(id)); if(!s.exists()) throw new Error('Case not found.'); return s.val(); };
-  const caseClosed = c => ['CASE CLOSED','CLOSED','ARCHIVED'].includes(String(c?.status||'').toUpperCase()) || !!c?.closedAt;
-  const approvedFinanceEntry = e => e && String(e.status||'Approved').toLowerCase()==='approved' && ['CREDIT','DEBIT','EXPENSE'].includes(String(e.type||'').toUpperCase());
-
-  // One idempotent transaction in the existing finance ledger. A deterministic
-  // key prevents a retry/double click from creating a second credit or debit.
-  window.fmApplyOfficeLedgerEntry = async function(entryId, entry, options={}) {
-    if (!auth.currentUser) throw new Error('Please sign in again.');
-    const key = `fm_${entryId}`;
-    const tx = await runTransaction(ledgerRef(), current => {
-      const ledger = current && typeof current === 'object' ? current : {};
-      if (ledger[key]) return ledger;
-      let globalBalance = 0, caseBalance = 0;
-      Object.values(ledger).forEach(e => {
-        if (!approvedFinanceEntry(e)) return;
-        const amount = money(e.amount);
-        if (String(e.type).toUpperCase()==='CREDIT') globalBalance += amount; else globalBalance -= amount;
-        if (String(e.caseId||'') === String(entry.caseId||'')) {
-          if (String(e.type).toUpperCase()==='CREDIT') caseBalance += amount; else caseBalance -= amount;
-        }
-      });
-      const amount = money(entry.amount);
-      if (!(amount > 0)) return;
-      if (String(entry.type).toUpperCase()==='DEBIT') {
-        if (globalBalance + 0.0001 < amount) return;
-        if (options.caseBudget !== undefined && money(options.caseBudget) + caseBalance + 0.0001 < amount) return;
-      }
-      ledger[key] = {...entry, ledgerEntryId:key, status:'Approved', timestamp:entry.timestamp || stamp()};
-      return ledger;
-    }, {applyLocally:false});
-    const saved = tx.snapshot?.child(key)?.val();
-    if (!tx.committed && !saved) throw new Error('Ledger transaction was not committed.');
-    if (!saved) throw new Error('Ledger entry could not be confirmed.');
-    if (String(saved.caseId||'') !== String(entry.caseId||'')) throw new Error('Ledger idempotency key collision.');
-    return {key, entry:saved, alreadyExisted:!tx.committed};
-  };
-
-  // Authenticated signature pad. The signer identity is always taken from the
-  // currently authenticated session; no UID/name can be supplied by the caller.
-  window.fmOpenSignaturePad = async function(caseId, role, documentRef, status='APPROVED', recordPath='') {
-    if (!auth.currentUser || !userUid()) return alert('Sign in before signing.');
-    const c = await readCase(caseId);
-    const uid = userUid();
-    const normalizedRole = String(role||'').toLowerCase();
-    if (normalizedRole.includes('applicant') && c.applicantUid !== uid) return alert('Only the applicant can sign as Applicant / Case Incharge.');
-    if (normalizedRole.includes('contributing teacher')) {
-      const contribution = c.contributions?.[recordPath.split('/').pop()];
-      if (!contribution || contribution.teacherUid !== uid) return alert('Only the contributing teacher can sign this contribution.');
-    }
-    if (/approving teacher/i.test(role) && !(isHOD() || isOfficeAdmin())) return alert('Only an Approving Teacher / Admin can sign in this role.');
-    if (/project head/i.test(role) && !(isPH() || isOfficeAdmin())) return alert('Only Project Head / Admin can sign in this role.');
-    if (/case closure/i.test(role) && !(isPH() || isOfficeAdmin())) return alert('Only Project Head / Admin can sign as Case Closure Authority.');
-    if (/procurement verifier/i.test(role) && !canApprove()) return alert('Procurement verifier role is not authorised for this account.');
-    const old = document.getElementById('fmSignatureModal'); if (old) old.remove();
-    const modal = document.createElement('div'); modal.id='fmSignatureModal';
-    modal.style.cssText='position:fixed;inset:0;z-index:10050;background:rgba(15,23,42,.72);display:flex;align-items:center;justify-content:center;padding:12px;overflow:auto;';
-    modal.innerHTML=`<div style="background:#fff;border-radius:14px;padding:18px;width:min(620px,100%);max-height:95vh;overflow:auto;box-shadow:0 20px 60px #0005"><h3 style="margin:0 0 8px;color:#12345a">Electronic Signature</h3><p style="font-size:13px;color:#475569">Case: <b>${esc(caseId)}</b><br>Signing as: <b>${esc(role)}</b><br>Account: <b>${esc(userName())}</b> (${esc(uid)})<br>Document / transaction: <b>${esc(documentRef)}</b></p><label style="font-size:12px;font-weight:bold">Draw your signature below</label><canvas id="fmSignatureCanvas" width="900" height="260" style="width:100%;height:170px;border:2px solid #94a3b8;border-radius:8px;touch-action:none;background:#fff"></canvas><div style="display:flex;gap:8px;flex-wrap:wrap;margin:10px 0"><button type="button" class="secondary" id="fmSigClear">CLEAR</button><label style="font-size:12px;display:flex;align-items:center;gap:7px"><input type="checkbox" id="fmSigConsent"> I confirm this is my own signature and I approve this record.</label></div><div style="display:flex;gap:8px;justify-content:flex-end"><button type="button" class="secondary" id="fmSigCancel">CANCEL</button><button type="button" class="success" id="fmSigSave">SAVE SIGNATURE</button></div><p id="fmSigError" style="color:#b91c1c;font-size:12px"></p></div>`;
-    document.body.appendChild(modal);
-    const canvas=modal.querySelector('#fmSignatureCanvas'), ctx=canvas.getContext('2d'); ctx.strokeStyle='#0f172a';ctx.lineWidth=5;ctx.lineCap='round';ctx.lineJoin='round';
-    let drawing=false, drew=false;
-    const pos=e=>{const r=canvas.getBoundingClientRect();const p=e.touches?.[0]||e;return {x:(p.clientX-r.left)*canvas.width/r.width,y:(p.clientY-r.top)*canvas.height/r.height};};
-    const start=e=>{e.preventDefault();drawing=true;const p=pos(e);ctx.beginPath();ctx.moveTo(p.x,p.y);};
-    const move=e=>{if(!drawing)return;e.preventDefault();const p=pos(e);ctx.lineTo(p.x,p.y);ctx.stroke();drew=true;};
-    const end=()=>{drawing=false;};
-    canvas.addEventListener('pointerdown',start);canvas.addEventListener('pointermove',move);window.addEventListener('pointerup',end,{once:false});
-    modal.querySelector('#fmSigClear').onclick=()=>{ctx.clearRect(0,0,canvas.width,canvas.height);drew=false;};
-    modal.querySelector('#fmSigCancel').onclick=()=>modal.remove();
-    modal.querySelector('#fmSigSave').onclick=async()=>{
-      const saveBtn=modal.querySelector('#fmSigSave'), err=modal.querySelector('#fmSigError');
-      if(!drew){err.textContent='Please draw your signature.';return;} if(!modal.querySelector('#fmSigConsent').checked){err.textContent='Please confirm that this is your own signature.';return;}
-      saveBtn.disabled=true;saveBtn.textContent='SAVING…';
-      try{
-        const latest=await readCase(caseId); if(caseClosed(latest)) throw new Error('This case is closed and locked.');
-        const signature={signatoryUid:uid,signatoryName:userName(),email:userEmail(),designation:currentUser?.designation||currentUser?.role||role,role,signatureData:canvas.toDataURL('image/png'),method:'AUTHENTICATED_USER_DRAWN_SIGNATURE',date:new Date().toISOString().slice(0,10),timestamp:stamp(),caseId,documentRef,status};
-        const sigRef=await push(projectAwareRef(`fund_workflows/${caseId}/signatures`),signature);
-        if(recordPath) await update(projectAwareRef(`fund_workflows/${caseId}/${recordPath}`),{signatureKey:sigRef.key,signatureStatus:status,signatureAt:signature.timestamp,signatureUid:uid});
-        await addAudit(caseId,`E-signature recorded: ${role}`,`${status} — ${documentRef}`,{signatureKey:sigRef.key,signatoryUid:uid});
-        modal.remove();await window.fmOpenCase(caseId);
-      }catch(e){err.textContent=e.message||String(e);saveBtn.disabled=false;saveBtn.textContent='SAVE SIGNATURE';}
-    };
-  };
-
-  window.fmRenderOfficeWorkflowExtension = async function(caseId){
-    const area=document.getElementById('fmCaseActionArea'); if(!area)return;
-    let c=window.fmCurrentCase; if(!c||c.caseId!==caseId)return;const ledgerSnap=await get(ledgerRef());const ledgerData=ledgerSnap.exists()?ledgerSnap.val():{};const globalFundBalance=Object.values(ledgerData).reduce((sum,e)=>{if(!e||String(e.status||'Approved').toLowerCase()!=='approved')return sum;const amount=money(e.amount);return String(e.type||'').toUpperCase()==='CREDIT'?sum+amount:(['DEBIT','EXPENSE'].includes(String(e.type||'').toUpperCase())?sum-amount:sum);},0);
-    const closed=caseClosed(c), canEdit=!closed&&(c.applicantUid===userUid()||canApprove());
-    const vendor=c.procurement?.vendor||{}; const quotations=c.procurement?.quotations||{}; const purchases=c.purchases||{}; const contributions=c.contributions||{}; const signatures=c.signatures||{};
-    const approvedContrib=Object.values(contributions).filter(x=>x.status==='APPROVED').reduce((s,x)=>s+money(x.amount),0);
-    const purchaseTotal=Object.values(purchases).filter(x=>x.status==='APPROVED').reduce((s,x)=>s+money(x.totalAmount),0);
-    const available=money(c.totalAmount)+approvedContrib-purchaseTotal;
-    const qRows=Object.entries(quotations).map(([id,q])=>`<tr><td>${esc(q.number||'-')}</td><td>${esc(q.date||'-')}</td><td>₹${money(q.amount).toLocaleString('en-IN')}</td><td>${q.finalApproved?'FINAL APPROVED':'Revision'}</td><td>${q.fileData?`<a href="${q.fileData}" download="${esc(q.fileName||'quotation.pdf')}">View PDF</a>`:'-'}</td></tr>`).join('');
-    const contributionRows=Object.entries(contributions).map(([id,x])=>`<tr><td>${esc(x.teacherName)}</td><td>₹${money(x.amount).toLocaleString('en-IN')}</td><td>${esc(x.paymentDate||'-')}</td><td>${esc(x.status)}</td><td>${esc(x.transactionReference||'-')}</td><td>${x.proofData?`<a href="${x.proofData}" download="${esc(x.proofName||'payment-proof')}">Proof</a>`:'-' }${x.status==='PENDING'&&canApprove?`<br><button class="success" onclick="window.fmVerifyTeacherContribution('${esc(caseId)}','${esc(id)}')">VERIFY & CREDIT</button> <button class="danger" onclick="window.fmRejectTeacherContribution('${esc(caseId)}','${esc(id)}')">REJECT</button>`:''}</td></tr>`).join('');
-    const purchaseRows=Object.entries(purchases).map(([id,p])=>`<tr><td>${esc(p.productName)}</td><td>${esc(p.quantity)}</td><td>₹${money(p.totalAmount).toLocaleString('en-IN')}</td><td>${esc(p.invoiceNumber||'-')}</td><td>${esc(p.status)}</td><td>${p.billData?`<a href="${p.billData}" download="${esc(p.billName||'purchase-bill')}">Bill</a>`:'-'}</td></tr>`).join('');
-    const sigRows=Object.values(signatures).map(s=>`<tr><td>${esc(s.role)}</td><td>${esc(s.signatoryName)}</td><td>${esc(s.designation)}</td><td>${new Date(s.timestamp||0).toLocaleString('en-IN')}</td><td>${esc(s.status)}</td><td>${s.signatureData?`<img src="${s.signatureData}" alt="Signature" style="max-width:120px;max-height:45px">`:esc(s.method||'Authenticated approval')}</td></tr>`).join('');
-    const box=`<section id="fmOfficeExtension" style="margin-top:18px;border:2px solid #0f4c81;border-radius:10px;padding:16px;background:#f8fbff">
-      <h3 style="margin-top:0;color:#0f4c81">Office Fund Workflow — Procurement, Contributions & Audit</h3>
-      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin-bottom:14px">
-       <div style="background:white;padding:12px;border-radius:8px;border:1px solid #dbeafe"><small>Available Project Funds (ledger)</small><h3 style="color:${globalFundBalance<0?'#b91c1c':'#15803d'}">₹${globalFundBalance.toLocaleString('en-IN')}</h3></div><div style="background:white;padding:12px;border-radius:8px;border:1px solid #dbeafe"><small>Original approved budget</small><h3>₹${money(c.totalAmount).toLocaleString('en-IN')}</h3></div>
-       <div style="background:white;padding:12px;border-radius:8px;border:1px solid #dbeafe"><small>Approved teacher credits</small><h3>₹${approvedContrib.toLocaleString('en-IN')}</h3></div>
-       <div style="background:white;padding:12px;border-radius:8px;border:1px solid #dbeafe"><small>Approved purchases</small><h3>₹${purchaseTotal.toLocaleString('en-IN')}</h3></div>
-       <div style="background:white;padding:12px;border-radius:8px;border:1px solid #dbeafe"><small>Case available budget*</small><h3 style="color:${available<0?'#b91c1c':'#15803d'}">₹${available.toLocaleString('en-IN')}</h3></div>
-      </div><p style="font-size:11px;color:#64748b">*Case budget is calculated from the original case budget plus approved teacher credits less approved purchase entries. Global spend is also checked against the existing Project Funds ledger.</p>
-      <details open style="background:white;padding:12px;border:1px solid #dbeafe;border-radius:8px;margin:10px 0"><summary style="font-weight:800;cursor:pointer">1. Single selected vendor & quotations</summary>
-       <p><b>Selected vendor:</b> ${esc(vendor.name||'Not selected')} | ${esc(vendor.contact||'')} | ${esc(vendor.phone||'')}</p>
-       ${canEdit?`<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:8px"><input id="fmVendorName" placeholder="Vendor name" value="${esc(vendor.name||'')}"><input id="fmVendorContact" placeholder="Contact person" value="${esc(vendor.contact||'')}"><input id="fmVendorPhone" placeholder="Phone / email" value="${esc(vendor.phone||'')}"><input id="fmVendorAddress" placeholder="Address" value="${esc(vendor.address||'')}"><button class="info" onclick="window.fmSaveSingleVendor('${esc(caseId)}')">SAVE SELECTED VENDOR</button></div>
-       <hr><b>Add quotation / revised quotation (same vendor only)</b><div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:8px"><input id="fmQuoteNumber" placeholder="Quotation number"><input type="date" id="fmQuoteDate"><input type="number" min="0.01" step="0.01" id="fmQuoteAmount" placeholder="Quoted amount ₹"><input type="file" id="fmQuoteFile" accept="application/pdf"><button class="info" onclick="window.fmAddVendorQuotation('${esc(caseId)}')">UPLOAD QUOTATION</button></div>`:''}
-       <div class="table-wrapper"><table><thead><tr><th>Quotation No.</th><th>Date</th><th>Amount</th><th>Status</th><th>Document</th></tr></thead><tbody>${qRows||'<tr><td colspan="5">No quotations uploaded.</td></tr>'}</tbody></table></div>
-       ${canApprove&&Object.keys(quotations).length?`<label>Set final approved quotation</label><select id="fmFinalQuoteSelect"><option value="">Select quotation</option>${Object.entries(quotations).map(([id,q])=>`<option value="${esc(id)}" ${c.procurement?.finalQuotationId===id?'selected':''}>${esc(q.number)} — ₹${money(q.amount).toLocaleString('en-IN')}</option>`).join('')}</select><button class="success" onclick="window.fmApproveFinalQuotation('${esc(caseId)}')">APPROVE FINAL QUOTATION (E-SIGN)</button>`:''}
-       ${c.procurement?.finalQuotationId?`<p style="color:#15803d;font-weight:bold">Final approved quotation: ${esc(quotations[c.procurement.finalQuotationId]?.number||c.procurement.finalQuotationId)}</p>`:''}
-      </details>
-      <details style="background:white;padding:12px;border:1px solid #dbeafe;border-radius:8px;margin:10px 0"><summary style="font-weight:800;cursor:pointer">2. Teacher additional contribution</summary>
-       ${!closed?`<p><b>How much money are you contributing to this case?</b></p><div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:8px"><input id="fmContributionAmount" type="number" min="0.01" step="0.01" placeholder="Exact amount in INR"><input id="fmContributionDate" type="date" value="${new Date().toISOString().slice(0,10)}"><select id="fmContributionMode"><option value="UPI">UPI</option><option value="BANK TRANSFER">Bank transfer</option><option value="CASH">Cash</option><option value="CHEQUE">Cheque</option><option value="OTHER">Other</option></select><input id="fmContributionRef" placeholder="Transaction reference"><input id="fmContributionProof" type="file" accept="image/*,application/pdf"><button class="success" onclick="window.fmSubmitTeacherContribution('${esc(caseId)}')">SUBMIT CONTRIBUTION FOR VERIFICATION</button></div>`:'<p>Case closed — new contributions are locked.</p>'}
-       <div class="table-wrapper"><table><thead><tr><th>Teacher</th><th>Amount</th><th>Date</th><th>Status</th><th>Reference</th><th>Proof / Action</th></tr></thead><tbody>${contributionRows||'<tr><td colspan="6">No teacher contributions.</td></tr>'}</tbody></table></div>
-      </details>
-      <details style="background:white;padding:12px;border:1px solid #dbeafe;border-radius:8px;margin:10px 0"><summary style="font-weight:800;cursor:pointer">3. Purchase register</summary>
-       ${canEdit&& !closed?`<p>Purchases require the selected vendor, final approved quotation, and available approved funds.</p><div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:8px"><input id="fmPurchaseName" placeholder="Product name"><input id="fmPurchaseDescription" placeholder="Description"><input id="fmPurchaseQty" type="number" min="1" step="1" placeholder="Quantity"><input id="fmPurchaseUnit" type="number" min="0.01" step="0.01" placeholder="Unit price ₹"><input id="fmPurchaseDate" type="date" value="${new Date().toISOString().slice(0,10)}"><input id="fmPurchaseInvoice" placeholder="Invoice number"><input id="fmPurchaseBill" type="file" accept="image/*,application/pdf"><input id="fmPurchasePaymentProof" type="file" accept="image/*,application/pdf"><input id="fmPurchaseDeliveryEvidence" type="file" accept="image/*,application/pdf" title="Delivery evidence (optional)"><input id="fmPurchaseAssetTag" placeholder="Asset Tag ID / QR (if applicable)"><button class="success" onclick="window.fmSubmitPurchase('${esc(caseId)}')">SUBMIT PURCHASE FOR APPROVAL</button></div>`:''}
-       <div class="table-wrapper"><table><thead><tr><th>Product</th><th>Qty</th><th>Total</th><th>Invoice</th><th>Status</th><th>Bill</th></tr></thead><tbody>${purchaseRows||'<tr><td colspan="6">No purchase records.</td></tr>'}</tbody></table></div>
-       ${Object.entries(purchases).filter(([,p])=>p.status==='PENDING APPROVAL').map(([id,p])=>`<div style="padding:10px;border:1px solid #fbbf24;margin:8px 0;border-radius:8px"><b>${esc(p.productName)}</b> — ₹${money(p.totalAmount).toLocaleString('en-IN')}<br><small>Vendor: ${esc(vendor.name||'-')} | Quote: ${esc(p.quotationNumber||'-')}</small><p><button class="info" onclick="window.fmSignPurchaseRole('${esc(caseId)}','${esc(id)}','Procurement Verifier')">SIGN AS PROCUREMENT VERIFIER</button> <button class="info" onclick="window.fmSignPurchaseRole('${esc(caseId)}','${esc(id)}','Project Head / Admin')">SIGN AS PROJECT HEAD / ADMIN</button> <button class="success" onclick="window.fmApprovePurchase('${esc(caseId)}','${esc(id)}')">APPROVE & DEBIT PROJECT FUNDS</button></p></div>`).join('')}
-      </details>
-      <details style="background:white;padding:12px;border:1px solid #dbeafe;border-radius:8px;margin:10px 0"><summary style="font-weight:800;cursor:pointer">4. Electronic signature register</summary><div class="table-wrapper"><table><thead><tr><th>Role</th><th>Signatory</th><th>Designation</th><th>Date / Time</th><th>Status</th><th>Signature</th></tr></thead><tbody>${sigRows||'<tr><td colspan="6">No signatures recorded yet.</td></tr>'}</tbody></table></div>
-       <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px">${!closed?`<button class="info" onclick="window.fmOpenSignaturePad('${esc(caseId)}','Applicant / Case Incharge','CASE:${esc(caseId)}:APPLICATION')">SIGN AS APPLICANT / CASE INCHARGE</button>${canApprove?`<button class="info" onclick="window.fmOpenSignaturePad('${esc(caseId)}','Approving Teacher','CASE_APPROVAL:${esc(caseId)}')">SIGN AS APPROVING TEACHER</button><button class="info" onclick="window.fmOpenSignaturePad('${esc(caseId)}','Project Head / Admin','CASE_APPROVAL:${esc(caseId)}')">SIGN AS PROJECT HEAD / ADMIN</button><button class="info" onclick="window.fmOpenSignaturePad('${esc(caseId)}','Case Closure Authority','CASE_CLOSURE:${esc(caseId)}')">SIGN AS CASE CLOSURE AUTHORITY</button>`:''}`:''}<button class="info" onclick="window.generateCaseFilePrint('${esc(caseId)}')">VIEW CONSOLIDATED A4 CLOSURE REPORT</button>${canApprove&&closed?`<button class="warning" onclick="window.fmReopenCase('${esc(caseId)}')">REOPEN CASE (AUDIT LOGGED)</button>`:''}</div>
-      </details>
-      ${closed?'<div style="padding:12px;background:#ecfdf5;border:1px solid #86efac;border-radius:8px;color:#166534;font-weight:bold">CASE CLOSED — NORMAL EDITING IS LOCKED. Evidence and financial records remain preserved.</div>':''}
-    </section>`;
-    area.insertAdjacentHTML('beforeend',box);
-  };
-
-  const oldOpenCase=window.fmOpenCase;
-  window.fmOpenCase=async function(caseId){ await oldOpenCase(caseId); await window.fmRenderOfficeWorkflowExtension(caseId); };
-
-  window.fmSaveSingleVendor=async function(caseId){
-    const c=await readCase(caseId);if(caseClosed(c))return alert('Closed case is locked.');
-    const name=document.getElementById('fmVendorName')?.value.trim(),contact=document.getElementById('fmVendorContact')?.value.trim(),phone=document.getElementById('fmVendorPhone')?.value.trim(),address=document.getElementById('fmVendorAddress')?.value.trim();
-    if(!name||!phone)return alert('Vendor name and contact details are required.');
-    if(c.procurement?.vendor?.name&&c.procurement.vendor.name!==name&&(Object.keys(c.purchases||{}).length||Object.keys(c.procurement?.quotations||{}).length))return alert('The selected vendor cannot be changed after quotations or purchases have been recorded. This case must retain one vendor.');
-    await update(projectAwareRef(`fund_workflows/${caseId}/procurement/vendor`),{name,contact,phone,address,selectedByUid:userUid(),selectedByName:userName(),selectedAt:stamp()});
-    await addAudit(caseId,'Single vendor selected',`${name} — ${phone}`);await window.fmOpenCase(caseId);
-  };
-  window.fmAddVendorQuotation=async function(caseId){
-    const c=await readCase(caseId);if(caseClosed(c))return alert('Closed case is locked.');if(!c.procurement?.vendor?.name)return alert('Select the single vendor before uploading quotations.');
-    const number=document.getElementById('fmQuoteNumber')?.value.trim(),date=document.getElementById('fmQuoteDate')?.value,amount=money(document.getElementById('fmQuoteAmount')?.value),file=document.getElementById('fmQuoteFile')?.files?.[0];
-    if(!number||!date||!(amount>0)||!file)return alert('Enter quotation number, date, amount and upload the quotation PDF.');if(file.type!=='application/pdf'||file.size>4*1024*1024)return alert('Quotation must be a PDF under 4 MB.');
-    const data=await fileToDataUrl(file),qRef=push(projectAwareRef(`fund_workflows/${caseId}/procurement/quotations`));const qTx=await runTransaction(projectAwareRef(`fund_workflows/${caseId}/procurement/quotations`),current=>{const rows=current&&typeof current==='object'?current:{};if(Object.values(rows).some(q=>String(q.number||'').trim().toLowerCase()===number.toLowerCase()))return;rows[qRef.key]={vendorName:c.procurement.vendor.name,number,date,amount,fileName:file.name,fileData:data,uploadedByUid:userUid(),uploadedByName:userName(),uploadedAt:stamp(),finalApproved:false};return rows;},{applyLocally:false});if(!qTx.committed)return alert('This quotation number already exists for the selected vendor.');await addAudit(caseId,'Vendor quotation uploaded',`${number} from ${c.procurement.vendor.name}`);await window.fmOpenCase(caseId);
-  };
-  window.fmApproveFinalQuotation=async function(caseId){
-    const id=document.getElementById('fmFinalQuoteSelect')?.value;if(!id)return alert('Select the final quotation.');const c=await readCase(caseId);if(!canApprove())return alert('Approver role required.');if(caseClosed(c))return alert('Case closed.');const q=c.procurement?.quotations?.[id];if(!q)return alert('Quotation not found.');
-    await window.fmOpenSignaturePad(caseId,'Project Head / Admin',`FINAL QUOTATION ${q.number}`,'APPROVED');
-    // Signature modal records the approval. Final selection is saved only after the signer confirms the drawn signature.
-    const orig=window.fmOpenCase; // modal refreshes the case; selection saved via a follow-up explicit confirmation below.
-    if(confirm(`Set quotation ${q.number} as the final approved procurement reference?`)){
-      await update(projectAwareRef(`fund_workflows/${caseId}/procurement`),{finalQuotationId:id,finalQuotationApprovedAt:stamp(),finalQuotationApprovedByUid:userUid(),finalQuotationApprovedByName:userName()});
-      await addAudit(caseId,'Final quotation approved',`Quotation ${q.number} — ₹${q.amount}`);await window.fmOpenCase(caseId);
-    }
-  };
-  window.fmSubmitTeacherContribution=async function(caseId){
-    const c=await readCase(caseId);if(caseClosed(c))return alert('Case closed.');const amount=money(document.getElementById('fmContributionAmount')?.value),date=document.getElementById('fmContributionDate')?.value,mode=document.getElementById('fmContributionMode')?.value,refNo=document.getElementById('fmContributionRef')?.value.trim(),file=document.getElementById('fmContributionProof')?.files?.[0];
-    if(!(amount>0)||!date||!mode||!refNo||!file)return alert('Enter exact amount, date, payment mode, transaction reference and payment proof.');if(date>new Date().toISOString().slice(0,10))return alert('Payment date cannot be in the future.');if(!(file.type==='application/pdf'||file.type.startsWith('image/')))return alert('Payment proof must be a PDF or image.');if(file.size>4*1024*1024)return alert('Payment proof must be under 4 MB.');
-    const proof=await fileToDataUrl(file),r=push(projectAwareRef(`fund_workflows/${caseId}/contributions`));const contributionTx=await runTransaction(projectAwareRef(`fund_workflows/${caseId}/contributions`),current=>{const rows=current&&typeof current==='object'?current:{};if(Object.values(rows).some(x=>x.teacherUid===userUid()&&String(x.transactionReference||'').trim().toLowerCase()===refNo.toLowerCase()&&x.status!=='REJECTED'))return;rows[r.key]={contributionId:r.key,caseId,teacherUid:userUid(),teacherName:userName(),teacherEmail:userEmail(),amount,currency:'INR',paymentDate:date,paymentMode:mode,transactionReference:refNo,proofData:proof,proofName:file.name,status:'PENDING',submittedAt:stamp()};return rows;},{applyLocally:false});if(!contributionTx.committed)return alert('A contribution with this transaction reference has already been submitted.');
-    await addAudit(caseId,'Teacher contribution submitted',`₹${amount.toFixed(2)} by ${userName()} — pending verification.`,{contributionId:r.key});await window.fmOpenSignaturePad(caseId,'Contributing Teacher',`CONTRIBUTION:${r.key}`,'SUBMITTED',`contributions/${r.key}`);await window.fmOpenCase(caseId);
-  };
-  window.fmVerifyTeacherContribution=async function(caseId,id){
-    if(!canApprove())return alert('Only an authorised approver can verify contributions.');const c=await readCase(caseId);if(caseClosed(c))return alert('Case closed.');const x=c.contributions?.[id];if(!x)return alert('Contribution not found.');if(x.teacherUid===userUid())return alert('A teacher cannot verify their own contribution.');if(x.status==='REJECTED')return alert('Rejected contribution cannot be credited.');const teacherSigned=Object.values(c.signatures||{}).some(s=>s.documentRef===`CONTRIBUTION:${id}`&&s.signatoryUid===x.teacherUid&&s.role==='Contributing Teacher'&&s.status==='SUBMITTED');if(!teacherSigned)return alert('The contributing teacher must sign this contribution before verification.');const approverRole=(isPH()||isOfficeAdmin())?'Project Head / Admin':'Approving Teacher';await window.fmOpenSignaturePad(caseId,approverRole,`CONTRIBUTION_APPROVAL:${id}`,'APPROVED');const signedCase=await readCase(caseId);if(!Object.values(signedCase.signatures||{}).some(s=>s.documentRef===`CONTRIBUTION_APPROVAL:${id}`&&s.signatoryUid===userUid()&&s.status==='APPROVED'))return alert('Approver signature is required before credit.');
-    const recordRef=projectAwareRef(`fund_workflows/${caseId}/contributions/${id}`);const reservation=await runTransaction(recordRef,current=>{if(!current||current.status!=='PENDING')return;return {...current,status:'VERIFYING',verificationStartedByUid:userUid(),verificationStartedByName:userName(),verificationStartedAt:stamp()};},{applyLocally:false});if(!reservation.committed)return alert('This contribution is already being processed or is no longer pending.');
-    try{const ledger=await window.fmApplyOfficeLedgerEntry(`teacher_credit_${caseId}_${id}`,{type:'CREDIT',amount:money(x.amount),desc:`Teacher contribution — ${x.teacherName} — ${caseId}`,mode:x.paymentMode,status:'Approved',by:userName(),caseId,contributionId:id,teacherUid:x.teacherUid,teacherName:x.teacherName,transactionReference:x.transactionReference,source:'MRPSP_TEACHER_CONTRIBUTION'});await update(recordRef,{status:'APPROVED',verifiedByUid:userUid(),verifiedByName:userName(),verifiedAt:stamp(),creditEntryKey:ledger.key});await addAudit(caseId,'Teacher contribution verified and credited',`₹${money(x.amount).toFixed(2)} credited once to Project Funds. Ledger: ${ledger.key}`,{contributionId:id,ledgerEntryKey:ledger.key});await window.fmOpenCase(caseId);}catch(e){await runTransaction(recordRef,current=>current&&current.status==='VERIFYING'&&current.verificationStartedByUid===userUid()?{...current,status:'PENDING',verificationError:String(e.message||e)}:undefined,{applyLocally:false});throw e;}
-  };
-  window.fmRejectTeacherContribution=async function(caseId,id){if(!canApprove())return alert('Approver role required.');const c=await readCase(caseId);if(c.contributions?.[id]?.teacherUid===userUid())return alert('A teacher cannot reject their own contribution.');const reason=prompt('Enter rejection reason:');if(!reason?.trim())return;const role=(isPH()||isOfficeAdmin())?'Project Head / Admin':'Approving Teacher';await window.fmOpenSignaturePad(caseId,role,`CONTRIBUTION_REJECTION:${id}`,'REJECTED');const signed=await readCase(caseId);if(!Object.values(signed.signatures||{}).some(s=>s.documentRef===`CONTRIBUTION_REJECTION:${id}`&&s.signatoryUid===userUid()&&s.status==='REJECTED'))return alert('Rejection signature is required.');const r=projectAwareRef(`fund_workflows/${caseId}/contributions/${id}`);const tx=await runTransaction(r,c=>{if(!c||c.status!=='PENDING')return;return {...c,status:'REJECTED',rejectedByUid:userUid(),rejectedByName:userName(),rejectedAt:stamp(),rejectionReason:reason.trim()};},{applyLocally:false});if(!tx.committed)return alert('Contribution is no longer pending.');await addAudit(caseId,'Teacher contribution rejected',reason.trim(),{contributionId:id});await window.fmOpenCase(caseId);};
-
-  window.fmSubmitPurchase=async function(caseId){
-    const c=await readCase(caseId);if(caseClosed(c))return alert('Case closed.');const vendor=c.procurement?.vendor,quoteId=c.procurement?.finalQuotationId,q=c.procurement?.quotations?.[quoteId];if(!vendor?.name||!q)return alert('A single vendor and final approved quotation are required before purchase.');
-    const productName=document.getElementById('fmPurchaseName')?.value.trim(),description=document.getElementById('fmPurchaseDescription')?.value.trim(),quantity=Math.floor(money(document.getElementById('fmPurchaseQty')?.value)),unitPrice=money(document.getElementById('fmPurchaseUnit')?.value),purchaseDate=document.getElementById('fmPurchaseDate')?.value,invoiceNumber=document.getElementById('fmPurchaseInvoice')?.value.trim(),billFile=document.getElementById('fmPurchaseBill')?.files?.[0],proofFile=document.getElementById('fmPurchasePaymentProof')?.files?.[0],assetTagId=document.getElementById('fmPurchaseAssetTag')?.value.trim();
-    if(!productName||!description||quantity<1||!(unitPrice>0)||!purchaseDate||!invoiceNumber||!billFile||!proofFile)return alert('Complete all purchase fields, invoice number, bill and payment proof.');const totalAmount=quantity*unitPrice;const used=Object.values(c.purchases||{}).filter(p=>p.status==='APPROVED').reduce((s,p)=>s+money(p.totalAmount),0);const credits=Object.values(c.contributions||{}).filter(x=>x.status==='APPROVED').reduce((s,x)=>s+money(x.amount),0);if(totalAmount>money(c.totalAmount)+credits-used+0.0001)return alert('Purchase exceeds available case budget. Obtain additional approved funds first.');if(billFile.size>4*1024*1024||proofFile.size>4*1024*1024)return alert('Bill and payment proof must each be under 4 MB.');
-    const deliveryFile=document.getElementById('fmPurchaseDeliveryEvidence')?.files?.[0];if(deliveryFile&&deliveryFile.size>4*1024*1024)return alert('Delivery evidence must be under 4 MB.');const [billData,paymentProof,deliveryEvidenceData]=await Promise.all([fileToDataUrl(billFile),fileToDataUrl(proofFile),deliveryFile?fileToDataUrl(deliveryFile):Promise.resolve('')]);const r=push(projectAwareRef(`fund_workflows/${caseId}/purchases`));const purchaseTx=await runTransaction(projectAwareRef(`fund_workflows/${caseId}/purchases`),current=>{const rows=current&&typeof current==='object'?current:{};if(Object.values(rows).some(x=>String(x.invoiceNumber||'').trim().toLowerCase()===invoiceNumber.toLowerCase()&&x.status!=='REJECTED'))return;rows[r.key]={purchaseId:r.key,caseId,vendorName:vendor.name,vendorPhone:vendor.phone,quotationId:quoteId,quotationNumber:q.number,productName,description,quantity,unitPrice,totalAmount,purchaseDate,invoiceNumber,billData,billName:billFile.name,paymentProof,paymentProofName:proofFile.name,deliveryEvidenceData,deliveryEvidenceName:deliveryFile?.name||'',assetTagId,qrReference:assetTagId,status:'PENDING APPROVAL',submittedByUid:userUid(),submittedByName:userName(),submittedAt:stamp()};return rows;},{applyLocally:false});if(!purchaseTx.committed)return alert('This invoice number has already been submitted for this case.');await addAudit(caseId,'Purchase submitted for approval',`${productName} × ${quantity} — ₹${totalAmount.toFixed(2)}`,{purchaseId:r.key});await window.fmOpenCase(caseId);
-  };
-  window.fmSignPurchaseRole=async function(caseId,id,role){const c=await readCase(caseId);if(!c.purchases?.[id]||c.purchases[id].status!=='PENDING APPROVAL')return alert('Purchase is not pending approval.');await window.fmOpenSignaturePad(caseId,role,`PURCHASE:${id}`,'APPROVED',`purchases/${id}`);const key=role==='Procurement Verifier'?'procurementVerifierSignature':'projectHeadSignature';const sigs=Object.entries((await readCase(caseId)).signatures||{}).filter(([,s])=>s.documentRef===`PURCHASE:${id}`&&s.role===role);if(sigs.length)await update(projectAwareRef(`fund_workflows/${caseId}/purchases/${id}`),{[key]:sigs[sigs.length-1][0],[`${key}Uid`]:userUid()});};
-  window.fmApprovePurchase=async function(caseId,id){if(!canApprove())return alert('Approver role required.');const c=await readCase(caseId),p=c.purchases?.[id];if(!p||p.status!=='PENDING APPROVAL')return alert('Purchase is not pending.');const sigs=Object.values(c.signatures||{}).filter(s=>s.documentRef===`PURCHASE:${id}`&&s.status==='APPROVED');const verifier=sigs.find(s=>s.role==='Procurement Verifier'),head=sigs.find(s=>s.role==='Project Head / Admin');if(!verifier||!head||verifier.signatoryUid===head.signatoryUid)return alert('Two separate authenticated signatures are required: Procurement Verifier and Project Head/Admin.');
-    const ledger=await window.fmApplyOfficeLedgerEntry(`purchase_debit_${caseId}_${id}`,{type:'DEBIT',amount:money(p.totalAmount),desc:`Purchase — ${p.productName} — ${caseId}`,mode:'PURCHASE',status:'Approved',by:userName(),caseId,purchaseId:id,vendorName:p.vendorName,invoiceNumber:p.invoiceNumber,source:'MRPSP_CASE_PURCHASE'},{caseBudget:money(c.totalAmount)});
-    const tx=await runTransaction(projectAwareRef(`fund_workflows/${caseId}/purchases/${id}`),current=>{if(!current)return;if(current.status==='REJECTED')return;return {...current,status:'APPROVED',approvedAt:stamp(),approvedByUid:userUid(),approvedByName:userName(),financeLedgerEntryKey:ledger.key};},{applyLocally:false});if(!tx.committed&&!tx.snapshot?.val()?.financeLedgerEntryKey)return alert('Could not mark purchase approved; ledger entry remains recorded for safe retry.');await addAudit(caseId,'Purchase approved and Project Funds debited',`₹${money(p.totalAmount).toFixed(2)} debited once. Ledger: ${ledger.key}`,{purchaseId:id,ledgerEntryKey:ledger.key});await window.fmOpenCase(caseId);
-  };
-
-  // Existing disbursement flow now uses the same finance ledger transaction and never deletes the QR/evidence.
-  window.fmRecordPayment=async function(caseId){if(!canApprove())return alert('HOD / Project Head approval required.');const txn=document.getElementById('fmTxnId')?.value.trim();if(!txn)return alert('Transaction reference is required.');const c=await readCase(caseId);if(caseClosed(c))return alert('Case closed.');const role=(isPH()||isOfficeAdmin())?'Project Head / Admin':'Approving Teacher';const docRef=`CASE_FUND_TRANSFER:${caseId}:${txn}`;await window.fmOpenSignaturePad(caseId,role,docRef,'APPROVED');const signed=await readCase(caseId);if(!Object.values(signed.signatures||{}).some(s=>s.documentRef===docRef&&s.signatoryUid===userUid()&&s.status==='APPROVED'))return alert('Authenticated transfer approval signature is required.');await update(caseRef(caseId),{status:'PURCHASE DOCUMENT PENDING',txnRef:txn,disbursedAt:stamp(),disbursedByUid:userUid(),disbursedByName:userName()});await addAudit(caseId,'Case funding transfer recorded',`Transfer reference ${txn}. Actual purchase expenditure will be debited once per approved invoice in the existing Project Funds ledger; QR and case evidence retained.`);alert('Case funding transfer reference recorded.');await window.fmOpenCase(caseId);};
-
-  // Do not erase submitted evidence when a bill is rejected; preserve the prior version in history.
-  window.fmVerifyPurchaseBill=async function(caseId,isApproved){if(!canApprove())return alert('Verifier role required.');const c=await readCase(caseId);if(caseClosed(c))return alert('Case closed.');const billRef=`BILL_VERIFICATION:${caseId}:${String(c.billProof||'').length}`;await window.fmOpenSignaturePad(caseId,'Procurement Verifier',billRef,isApproved?'APPROVED':'REJECTED');const signed=await readCase(caseId);if(!Object.values(signed.signatures||{}).some(s=>s.documentRef===billRef&&s.signatoryUid===userUid()&&s.status===(isApproved?'APPROVED':'REJECTED')))return alert('Verifier signature is required.');const comment=document.getElementById('fmActionComment')?.value.trim()||'';if(!isApproved&&!comment)return alert('Rejection reason is mandatory.');if(!c.billProof)return alert('No submitted bill found.');const historyRef=push(projectAwareRef(`fund_workflows/${caseId}/evidenceHistory`));await set(historyRef,{type:'PURCHASE_BILL',fileData:c.billProof,fileType:c.billType,archivedAt:stamp(),archivedByUid:userUid(),reason:isApproved?'Verified original bill':'Rejected bill retained before resubmission'});await update(caseRef(caseId),{status:isApproved?'INVENTORY VERIFICATION PENDING':'PURCHASE DOCUMENT PENDING',billVerified:!!isApproved,billVerificationAt:stamp(),billVerificationByUid:userUid(),billVerificationComment:comment});await addAudit(caseId,isApproved?'Purchase bill approved':'Purchase bill rejected — original evidence retained',comment);await window.fmOpenCase(caseId);};
-
-  // Closed cases are locked. Reopening is a separate authorised, audited event.
-  window.fmAdvanceCase=async function(caseId,newStatus){const c=await readCase(caseId);if(caseClosed(c))return alert('Closed case is locked. Use authorised REOPEN CASE.');const comment=document.getElementById('fmActionComment')?.value.trim()||'';if(newStatus.includes('REJECTED')&&!comment)return alert('Rejection reason is mandatory.');if(newStatus==='PENDING HOD APPROVAL'&&!isPH()&&!isOfficeAdmin())return alert('Project Head approval required.');if(newStatus==='PAYMENT PENDING'&&!canApprove())return alert('Approving Teacher / Admin permission required.');if(newStatus==='PENDING HOD APPROVAL'&&!Object.values(c.signatures||{}).some(s=>s.role==='Applicant / Case Incharge'&&s.status==='APPROVED'))return alert('Applicant / Case Incharge must sign the case first.');if(newStatus==='PENDING HOD APPROVAL'&&!Object.values(c.signatures||{}).some(s=>s.role==='Project Head / Admin'&&s.documentRef===`CASE_APPROVAL:${caseId}`&&s.status==='APPROVED'))return alert('Project Head / Admin must sign this approval first.');if(newStatus==='PAYMENT PENDING'&&!Object.values(c.signatures||{}).some(s=>s.role==='Approving Teacher'&&s.documentRef===`CASE_APPROVAL:${caseId}`&&s.status==='APPROVED'))return alert('Approving Teacher must sign this approval first.');if(newStatus.includes('REJECTED')){const role=(isPH()||isOfficeAdmin())?'Project Head / Admin':'Approving Teacher';const docRef=`CASE_REJECTION:${caseId}:${newStatus}`;await window.fmOpenSignaturePad(caseId,role,docRef,'REJECTED');const signed=await readCase(caseId);if(!Object.values(signed.signatures||{}).some(s=>s.documentRef===docRef&&s.signatoryUid===userUid()&&s.status==='REJECTED'))return alert('Authenticated rejection signature is required.');}await update(caseRef(caseId),{status:newStatus,lastStatusAt:stamp(),lastStatusByUid:userUid()});await addAudit(caseId,`Status changed to: ${newStatus}`,comment);await window.fmOpenCase(caseId);};
-  window.fmReopenCase=async function(caseId){if(!isOfficeAdmin()&&!isPH())return alert('Only Project Head / Admin can reopen a closed case.');const reason=prompt('Enter mandatory reason for reopening this case:');if(!reason?.trim())return;const c=await readCase(caseId);if(!caseClosed(c))return alert('Case is not closed.');const docRef=`CASE_REOPEN:${caseId}:${stamp()}`;await window.fmOpenSignaturePad(caseId,'Project Head / Admin',docRef,'APPROVED');const signed=await readCase(caseId);if(!Object.values(signed.signatures||{}).some(s=>s.documentRef===docRef&&s.signatoryUid===userUid()&&s.status==='APPROVED'))return alert('Reopening signature is required.');await update(caseRef(caseId),{status:'REOPENED',closedAt:null,reopenedAt:stamp(),reopenedByUid:userUid(),reopenedByName:userName(),reopenReason:reason.trim()});await addAudit(caseId,'Case reopened by authorised authority',reason.trim(),{reopenedByUid:userUid()});await window.fmOpenCase(caseId);};
-
-  // Replace destructive deletion with a protected archival request. No evidence or ledger rows are removed here.
-  window.fmDeleteCase=async function(caseId){if(!isOfficeAdmin())return alert('Only an administrator can initiate the case deletion authorisation process.');const phrase=prompt(`To request deletion authorisation, type: DELETE REQUEST ${caseId}`);if(phrase!==`DELETE REQUEST ${caseId}`)return alert('Deletion request cancelled.');const reason=prompt('Enter the mandatory deletion reason:');if(!reason?.trim())return;await update(caseRef(caseId),{deletionRequest:{status:'PENDING AUTHORISED REVIEW',requestedByUid:userUid(),requestedByName:userName(),requestedAt:stamp(),reason:reason.trim()}});await addAudit(caseId,'Case deletion authorisation requested','Evidence and financial records retained; no deletion performed.');alert('Deletion request recorded. Case evidence and finance entries remain intact.');await window.fmOpenCase(caseId);};
-
-  window.fmAttemptClosure=async function(caseId){if(!canApprove())return alert('Case Closure Authority permission required.');const c=await readCase(caseId);if(caseClosed(c))return alert('Case already closed.');const pending=Object.values(c.contributions||{}).some(x=>x.status==='PENDING')||Object.values(c.purchases||{}).some(x=>x.status==='PENDING APPROVAL');if(pending)return alert('Resolve all pending contributions and purchases before closure.');const unapproved=Object.values(c.purchases||{}).some(x=>x.status==='PENDING APPROVAL');if(unapproved)return alert('Every submitted purchase must be approved or formally rejected before closure.');if(!c.procurement?.vendor?.name||!c.procurement?.finalQuotationId)return alert('A selected vendor and final approved quotation are required.');const checks=document.querySelectorAll('.fm-asset-check:checked');if(document.querySelectorAll('.fm-asset-check').length&&!checks.length)return alert('Select and verify the asset tags first.');const ids=[...checks].map(x=>x.value);const requiredTags=Object.values(c.purchases||{}).filter(p=>p.status==='APPROVED'&&p.assetTagId).map(p=>String(p.assetTagId));if(requiredTags.some(tag=>!ids.includes(tag)))return alert('Every purchased Asset Tag ID must be scanned and selected before closure.');for(const tag of ids){const asset=(window.fmScannedAssetsData||[]).find(a=>a.barcode===tag);if(!asset||money(asset.usageCount)>1)return alert('Asset verification failed for tag '+tag);}
-    const signatures=Object.values(c.signatures||{});const hasApplicant=signatures.some(s=>s.role==='Applicant / Case Incharge'&&s.status==='APPROVED');const hasPH=signatures.some(s=>s.role==='Project Head / Admin'&&s.documentRef===`CASE_APPROVAL:${caseId}`&&s.status==='APPROVED');const hasClosure=signatures.some(s=>s.role==='Case Closure Authority'&&s.status==='APPROVED');if(!hasApplicant)return alert('Applicant / Case Incharge signature is required.');if(!hasPH)return alert('Project Head / Admin signature is required.');if(!hasClosure)return alert('Case Closure Authority must sign before final closure.');
-    if(!confirm('Finalise and lock this case? Evidence and finance history will be retained.'))return;await update(caseRef(caseId),{status:'CASE CLOSED',closedAt:stamp(),closedByUid:userUid(),closedByName:userName(),verifiedAssetTags:ids,closureAuthorisation:{uid:userUid(),name:userName(),role:currentUser?.designation||'Case Closure Authority',timestamp:stamp(),status:'APPROVED'}});await addAudit(caseId,'Case closed — evidence retained',`${ids.length} asset tags verified; closure authority recorded.`);alert('Case closed. Evidence and financial transactions have been preserved.');await window.fmOpenCase(caseId);};
-
-  // Official A4 case closure report; browser Print dialog provides Print and Save as PDF.
-  window.generateCaseFilePrint=async function(caseId){const c=window.fmCurrentCase;if(!c||c.caseId!==caseId)return;const financeSnap=await get(ledgerRef());const ledger=financeSnap.exists()?financeSnap.val():{};const contrib=Object.entries(c.contributions||{}).map(([id,x])=>({id,...x}));const purchases=Object.entries(c.purchases||{}).map(([id,x])=>({id,...x}));const credits=contrib.filter(x=>x.status==='APPROVED').reduce((s,x)=>s+money(x.amount),0);const debits=purchases.filter(x=>x.status==='APPROVED').reduce((s,x)=>s+money(x.totalAmount),0);const totalReceived=(c.disbursedAt?money(c.totalAmount):0)+credits;const signatures=Object.values(c.signatures||{});const q=c.procurement?.quotations?.[c.procurement?.finalQuotationId];const html=`<!doctype html><html><head><meta charset="utf-8"><title>MRPSP Case Closure ${esc(caseId)}</title><style>@page{size:A4;margin:14mm}body{font:10pt Arial,sans-serif;color:#172033}h1{text-align:center;font-size:17pt;margin:0}h2{font-size:12pt;background:#eaf1f8;padding:7px;margin:16px 0 7px}table{width:100%;border-collapse:collapse;margin:6px 0 12px}th,td{border:1px solid #9aa9b8;padding:5px;text-align:left;vertical-align:top}th{background:#eef2f6}.meta{display:grid;grid-template-columns:1fr 1fr;gap:6px;padding:10px;border:1px solid #9aa9b8}.totals{display:grid;grid-template-columns:repeat(2,1fr);gap:8px}.total{border:1px solid #9aa9b8;padding:8px}.sign{display:inline-block;width:31%;min-height:80px;vertical-align:top;border:1px solid #aaa;padding:6px;margin:3px}.sign img{max-width:100%;height:35px;object-fit:contain}.toolbar{position:sticky;top:0;background:#fff;padding:10px;text-align:center;border-bottom:1px solid #ddd}.toolbar button{padding:10px 20px;margin:4px}@media print{.toolbar{display:none}body{print-color-adjust:exact}}</style></head><body><div class="toolbar"><button onclick="window.print()">PRINT</button><button onclick="window.print()">SAVE AS PDF</button></div><h1>METRO RAILWAY PLATFORM SAFETY PROJECT</h1><p style="text-align:center">OFFICIAL OFFICE FUND CASE CLOSURE REPORT</p><div class="meta"><div><b>Case ID:</b> ${esc(c.caseId)}</div><div><b>Status:</b> ${esc(c.status)}</div><div><b>Applicant:</b> ${esc(c.applicantName)}</div><div><b>Applicant UID:</b> ${esc(c.applicantUid)}</div><div><b>Project:</b> ${esc(c.project)}</div><div><b>Team:</b> ${esc(c.team)}</div><div><b>Request date:</b> ${esc(c.reqDate)}</div><div><b>Purpose:</b> ${esc(c.purpose)}</div><div><b>Case transfer reference:</b> ${esc(c.txnRef||'Not recorded')}</div><div><b>Transfer timestamp:</b> ${c.disbursedAt?new Date(c.disbursedAt).toLocaleString('en-IN'):'Not recorded'}</div></div><h2>Original Application Evidence</h2><p>${c.originalApplication?.fileData?`<a href="${c.originalApplication.fileData}" download="${esc(c.originalApplication.fileName||'original-application')}">${esc(c.originalApplication.fileName||'Download original application')}</a>`:'No original application attachment was uploaded; the submitted case fields and audit record are retained.'}</p><h2>Budget & Financial Summary</h2><div class="totals"><div class="total">Original approved budget<br><b>₹${money(c.totalAmount).toFixed(2)}</b></div><div class="total">Approved teacher contributions<br><b>₹${credits.toFixed(2)}</b></div><div class="total">Total funds received / transferred<br><b>₹${totalReceived.toFixed(2)}</b></div><div class="total">Total approved expenditure<br><b>₹${debits.toFixed(2)}</b></div><div class="total">Remaining case budget<br><b>₹${(money(c.totalAmount)+credits-debits).toFixed(2)}</b></div><div class="total">Case transfer reference<br><b>${esc(c.txnRef||'Not recorded')}</b></div><div class="total">Closure timestamp<br><b>${c.closedAt?new Date(c.closedAt).toLocaleString('en-IN'):'Not closed'}</b></div></div><h2>Teacher-wise Additional Contributions</h2><table><tr><th>Teacher</th><th>UID</th><th>Amount</th><th>Date / Mode</th><th>Reference</th><th>Status / Ledger</th></tr>${contrib.map(x=>`<tr><td>${esc(x.teacherName)}</td><td>${esc(x.teacherUid)}</td><td>₹${money(x.amount).toFixed(2)}</td><td>${esc(x.paymentDate)} / ${esc(x.paymentMode)}</td><td>${esc(x.transactionReference)}</td><td>${esc(x.status)}<br>${x.proofData?`<a href="${x.proofData}" download="${esc(x.proofName||'teacher-payment-proof')}">Payment proof</a><br>`:''}${esc(x.creditEntryKey||'')}</td></tr>`).join('')||'<tr><td colspan="6">None</td></tr>'}</table><h2>Single Selected Vendor</h2><table><tr><th>Vendor</th><th>Contact</th><th>Phone / Email</th><th>Address</th></tr><tr><td>${esc(c.procurement?.vendor?.name)}</td><td>${esc(c.procurement?.vendor?.contact)}</td><td>${esc(c.procurement?.vendor?.phone)}</td><td>${esc(c.procurement?.vendor?.address)}</td></tr></table><h2>Final Approved Quotation</h2><table><tr><th>Quotation No.</th><th>Date</th><th>Amount</th><th>File</th></tr><tr><td>${esc(q?.number)}</td><td>${esc(q?.date)}</td><td>₹${money(q?.amount).toFixed(2)}</td><td>${q?.fileData?`<a href="${q.fileData}" download="${esc(q.fileName||'approved-quotation.pdf')}">${esc(q.fileName||'Download approved quotation')}</a>`:esc(q?.fileName||'Not uploaded')}</td></tr></table><h2>Complete Item-wise Purchase Register</h2><table><tr><th>Product / Description</th><th>Qty</th><th>Unit price</th><th>Total</th><th>Date</th><th>Invoice</th><th>Bill / Payment proof</th><th>Asset Tag / QR</th><th>Status / Ledger</th></tr>${purchases.map(x=>`<tr><td>${esc(x.productName)}<br>${esc(x.description)}</td><td>${esc(x.quantity)}</td><td>₹${money(x.unitPrice).toFixed(2)}</td><td>₹${money(x.totalAmount).toFixed(2)}</td><td>${esc(x.purchaseDate)}</td><td>${esc(x.invoiceNumber)}</td><td>${x.billData?`<a href="${x.billData}" download="${esc(x.billName||'purchase-bill')}">Purchase bill</a><br>`:''}${x.paymentProof?`<a href="${x.paymentProof}" download="${esc(x.paymentProofName||'payment-proof')}">Payment proof</a><br>`:''}${x.deliveryEvidenceData?`<a href="${x.deliveryEvidenceData}" download="${esc(x.deliveryEvidenceName||'delivery-evidence')}">Delivery evidence</a>`:'Delivery evidence: Not uploaded'}</td><td>${esc(x.assetTagId||x.qrReference||'-')}</td><td>${esc(x.status)}<br>${esc(x.financeLedgerEntryKey||'')}</td></tr>`).join('')||'<tr><td colspan="9">No purchases</td></tr>'}</table><h2>Project Funds Ledger References</h2><table><tr><th>Ledger key</th><th>Type</th><th>Amount</th><th>Case ID</th><th>Description</th><th>Status</th></tr>${Object.entries(ledger).filter(([k,e])=>e&&e.caseId===caseId).map(([k,e])=>`<tr><td>${esc(k)}</td><td>${esc(e.type)}</td><td>₹${money(e.amount).toFixed(2)}</td><td>${esc(e.caseId)}</td><td>${esc(e.desc)}</td><td>${esc(e.status)}</td></tr>`).join('')||'<tr><td colspan="6">No case-linked ledger transactions</td></tr>'}</table><h2>Electronic Signature Register</h2>${signatures.map(s=>`<div class="sign"><b>${esc(s.role)}</b><br>${esc(s.signatoryName)}<br>${esc(s.designation)}<br>${new Date(s.timestamp||0).toLocaleString('en-IN')}<br>${esc(s.status)}<br>Approval mode: ${esc(s.approvalMode||'DRAWN_E_SIGNATURE')}<br>${s.signatureData?`<img src="${s.signatureData}">`:''}<br><small>UID: ${esc(s.signatoryUid)}<br>Ref: ${esc(s.documentRef)}</small></div>`).join('')||'No signatures recorded.'}<h2>Closure Authorisation</h2><p>Authorised by: ${esc(c.closureAuthorisation?.name||c.closedByName||'-')} | UID: ${esc(c.closureAuthorisation?.uid||c.closedByUid||'-')} | Role: ${esc(c.closureAuthorisation?.role||'Case Closure Authority')} | Status: ${esc(c.closureAuthorisation?.status||'APPROVED')} | Timestamp: ${c.closedAt?new Date(c.closedAt).toLocaleString('en-IN'):'-'}</p><h2>Audit Timeline</h2><table><tr><th>Timestamp</th><th>Action</th><th>By</th><th>Comment</th></tr>${Object.values(c.audit||{}).sort((a,b)=>(a.timestamp||0)-(b.timestamp||0)).map(a=>`<tr><td>${a.timestamp?new Date(a.timestamp).toLocaleString('en-IN'):'-'}</td><td>${esc(a.action)}</td><td>${esc(a.by)}</td><td>${esc(a.comment)}</td></tr>`).join('')}</table><p style="text-align:center;margin-top:25px;font-size:8pt">System-generated report. Original evidence files remain attached to the case record.</p></body></html>`;const w=window.open('','_blank');if(!w)return alert('Allow pop-ups to generate the closure report.');w.document.open();w.document.write(html);w.document.close();};
-
-  const oldItemJudge=window.fmPHItemJudge;window.fmPHItemJudge=async function(caseId,itemIndex,judgeStatus){const c=await readCase(caseId);if(caseClosed(c))return alert('Closed case is locked.');if(!isPH()&&!isOfficeAdmin())return alert('Project Head / Admin permission required.');const docRef=`ITEM_REVIEW:${itemIndex}`;await window.fmOpenSignaturePad(caseId,'Project Head / Admin',docRef,judgeStatus);const signed=await readCase(caseId);if(!Object.values(signed.signatures||{}).some(s=>s.documentRef===docRef&&s.signatoryUid===userUid()&&s.status===judgeStatus))return alert('Project Head signature is required.');return oldItemJudge(caseId,itemIndex,judgeStatus);};
-  const oldSubmitProof=window.fmSubmitProof;window.fmSubmitProof=async function(caseId){const c=await readCase(caseId);if(caseClosed(c))return alert('Closed case is locked.');return oldSubmitProof(caseId);};
-  // Reliable case submission with upload errors and double-click protection.
-  window.fmSubmitRequest=async function(){
-    if(!window.fmCart?.length)return alert('Add at least one requirement.');if(!auth.currentUser||!currentUser?.uid)return alert('Please sign in again.');
-    const qrFile=document.getElementById('fmQrUpload')?.files?.[0],appFile=document.getElementById('fmOriginalApplicationUpload')?.files?.[0];if(!qrFile)return alert('Please upload the Payment QR code.');if(qrFile.size>2*1024*1024)return alert('Payment QR image must be under 2 MB.');if(appFile&&appFile.size>4*1024*1024)return alert('Original application must be under 4 MB.');
-    const btn=document.activeElement,oldText=btn?.innerText;if(btn){btn.disabled=true;btn.innerText='UPLOADING & SUBMITTING…';}
-    try{const [qrBase64,originalApplicationData]=await Promise.all([fileToDataUrl(qrFile),appFile?fileToDataUrl(appFile):Promise.resolve('')]);const caseId=generateCaseId();const totalAmount=window.fmCart.reduce((sum,it)=>sum+money(it.amount),0);if(!(totalAmount>0))throw new Error('Case total must be greater than zero.');const existing=await get(caseRef(caseId));if(existing.exists())throw new Error('Case ID collision. Please submit again.');const payload={caseId,applicantUid:userUid(),applicantName:userName(),applicantEmail:userEmail(),project:'Metro Railway Platform Safety Project',team:'MRPSP Operations',purpose:document.getElementById('fmPurpose')?.value||'Project Requirement',reqDate:document.getElementById('fmReqDate')?.value||new Date().toISOString().slice(0,10),items:window.fmCart,totalAmount,qrCode:qrBase64,originalApplication:originalApplicationData?{fileName:appFile.name,fileType:appFile.type,fileData:originalApplicationData,uploadedByUid:userUid(),uploadedAt:stamp()}:null,status:'UNDER PROJECT HEAD REVIEW',timestamp:stamp(),evidencePreserved:true};await set(caseRef(caseId),payload);await addAudit(caseId,'Request Submitted',`Total ₹${totalAmount.toFixed(2)} requested. Original application evidence ${appFile?'attached':'not attached'}.`);window.fmCart=[];window.fmShowView('dashboard');alert(`Request submitted. Case ID: ${caseId}. The applicant must sign before approval.`);await window.fmOpenCase(caseId);
-    }catch(e){console.error('Office Fund case submission failed',e);alert('Could not submit the case: '+(e.message||e));}finally{if(btn){btn.disabled=false;btn.innerText=oldText||'SUBMIT REQUEST';}}
-  };
-
-  // Protect Office Workflow finance entries from legacy Project Funds / Procurement
-  // edit, approve, reject and delete controls. Historical rows are append-only.
-  const isProtectedOfficeEntry=async key=>{const s=await get(projectAwareRef(`finance/${key}`));const v=s.exists()?s.val():null;return !!(v&&String(v.source||'').startsWith('MRPSP_'));};
-  const protectAction=(name, keyArg=0)=>{const old=window[name];if(typeof old!=='function')return;window[name]=async function(...args){const key=args[keyArg];if(key&&await isProtectedOfficeEntry(key))return alert('This is a case-linked Office Fund transaction. It is immutable and cannot be edited, approved, rejected or deleted from the general ledger screen.');return old.apply(this,args);};};
-  ['editFund','deleteFund','editExpense','editPurchase','approvePurchase','denyPurchase','deletePurchase'].forEach(n=>protectAction(n));
-  const oldSubmitFund=window.submitFund;window.submitFund=async function(){const k=document.getElementById('editFundKey')?.value;if(k&&await isProtectedOfficeEntry(k))return alert('Case-linked Office Fund entries are immutable.');return oldSubmitFund();};
-  const oldSubmitExpense=window.submitExpense;window.submitExpense=async function(){const k=document.getElementById('editExpenseKey')?.value;if(k&&await isProtectedOfficeEntry(k))return alert('Case-linked Office Fund entries are immutable.');return oldSubmitExpense();};
-  const oldSubmitPurchase=window.submitPurchase;window.submitPurchase=async function(){const k=document.getElementById('editPurchaseKey')?.value;if(k&&await isProtectedOfficeEntry(k))return alert('Case-linked Office Fund entries are immutable.');return oldSubmitPurchase();};
-
-  // Preserve historical QR and case evidence: old payment code is replaced above; deletion is now an audited request.
-  console.info('MRPSP Office Fund Workflow extension loaded.');
-})();
-
-
 // ==========================================
 // 🚨 PERFORMANCE IMPROVEMENT PLAN (PIP) ENGINE
 // ==========================================
@@ -19073,20 +18976,33 @@ const mrpspSafe = s => String(s ?? "").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"
 const mrpspUserEmail = u => u?.personalEmail1 || "";
 const mrpspIsProjectHeadPayable = u => {
   if(!u) return false;
-  // Project Head account remains payable even though it is also in the Admin allowlist.
-  if(String(u.email||"").toLowerCase() === "soham@metro.project") return true;
-  if(u.isProjectHead === true || u.projectHead === true) return true;
-  const roleText = [u.role,u.userRole,u.designation,u.position,u.title,u.projectRole,u.departmentRole]
-    .filter(Boolean).join(" ").toLowerCase().replace(/[_-]+/g," ");
-  return /(^|\b)(ph|project head)(\b|$)/i.test(roleText);
+  // Backward compatibility for the previously configured payable Project Head.
+  return String(u.email||"").trim().toLowerCase() === "soham@metro.project";
 };
+const mrpspIsAdminForPayment = (uid, u) => {
+  const roleRecord = mrpspPaymentCache.admins?.[uid];
+  if (roleRecord && typeof roleRecord.active === "boolean") {
+    return roleRecord.active;
+  }
+  const email = String(u?.email || "").trim().toLowerCase();
+  const legacyAdmin = Array.isArray(ADMIN_EMAILS) &&
+    ADMIN_EMAILS.some(e => String(e).trim().toLowerCase() === email);
+  const roleText = [u?.role,u?.userRole,u?.designation,u?.position,u?.title,u?.projectRole,u?.departmentRole]
+    .filter(Boolean).join(" ").toLowerCase().replace(/[_-]+/g," ");
+  return legacyAdmin || u?.isAdmin === true || /(^|\\b)admin(istrator)?(\\b|$)/i.test(roleText);
+};
+
 const mrpspStudentUsers = () => Object.entries(mrpspPaymentCache.users||{})
   .filter(([uid,u]) => {
-    // Include every active student account, even when no email is recorded.
-    // Exclude banned accounts and administrative accounts, except the payable Project Head.
     if(!u || u.banned === true) return false;
-    const email=String(u.email||"").toLowerCase();
-    return !ADMIN_EMAILS.some(e=>e.toLowerCase()===email) || mrpspIsProjectHeadPayable(u);
+    const adminRecord = mrpspPaymentCache.admins?.[uid];
+    // Admins are payable only when the explicit choice was YES during promotion.
+    // Older records without this field retain the legacy Soham exception.
+    if (mrpspIsAdminForPayment(uid, u)) {
+      if (typeof adminRecord?.payableInPayment === "boolean") return adminRecord.payableInPayment;
+      return mrpspIsProjectHeadPayable(u);
+    }
+    return true;
   })
   .map(([uid,u])=>({uid,...u}))
   .sort((a,b)=>String(a.name||a.email).localeCompare(String(b.name||b.email)));
@@ -19285,12 +19201,14 @@ window.mrpspSendPaymentEmail = async function(to, name, subject, payment, extra)
 window.mrpspLoadMemberPaymentDashboard = async function(mode){
   if(!auth.currentUser)return;
   try{
-    const [u,f,r,e,rf] = await Promise.all([
+    const [u,f,r,e,rf,a] = await Promise.all([
       get(projectAwareRef("users")),get(projectAwareRef("finance")),get(ref(db,"eoffice_requests")),
       get(projectAwareRef(`${MRPSP_MEMBER_PAYMENT_PATH}/exemptions`)),
-      get(projectAwareRef(`${MRPSP_MEMBER_PAYMENT_PATH}/refunds`))
+      get(projectAwareRef(`${MRPSP_MEMBER_PAYMENT_PATH}/refunds`)),
+      get(projectAwareRef("admins"))
     ]);
     mrpspPaymentCache.users=u.exists()?u.val():{};
+    mrpspPaymentCache.admins=a.exists()?a.val():{};
     mrpspPaymentCache.finance=f.exists()?f.val():{};
     mrpspPaymentCache.requests=r.exists()?r.val():{};
     mrpspPaymentCache.exemptions=e.exists()?e.val():{};
@@ -21777,159 +21695,437 @@ window.mrpspDownloadPaidReceipt=function(requestKey){
 
 
 <script>
-/* MRPSP streamlined Office Fund approval layer — preserves existing Firebase paths. */
+/* MRPSP Office Fund Workflow update: QR verification must precede bill submission. */
+(function () {
+  const fmRef = (path) => projectAwareRef(path);
+  const fmSigned = (purpose) => {
+    const typed = prompt(purpose + "\nType your full registered name to e-sign.");
+    if (!typed || !typed.trim()) throw new Error("Electronic signature is required.");
+    const expected = String(currentUser?.name || currentUser?.displayName || currentUser?.email || "").trim();
+    if (expected && typed.trim().toLowerCase() !== expected.toLowerCase()) {
+      throw new Error("The signature name must match the logged-in account.");
+    }
+    return {
+      name: typed.trim(),
+      uid: currentUser?.uid || "",
+      email: currentUser?.email || "",
+      timestamp: Date.now(),
+      method: "authenticated typed e-sign confirmation"
+    };
+  };
+
+  const originalOpenCase = window.fmOpenCase;
+  window.fmOpenCase = async function (caseId) {
+    await originalOpenCase.call(this, caseId);
+    const c = window.fmCurrentCase || {};
+    const area = document.getElementById("fmCaseActionArea");
+    if (!area) return;
+
+    // Make the bill details mandatory after successful QR verification.
+    if (c.status === "PURCHASE DOCUMENT PENDING" && area.innerHTML.includes("fmBillUpload")) {
+      if (!area.querySelector("#fmInvoiceNo")) {
+        const fields = document.createElement("div");
+        fields.innerHTML = `
+          <label style="display:block;font-weight:700;font-size:12px;margin:8px 0 4px;">Invoice / Bill Number *</label>
+          <input id="fmInvoiceNo" required placeholder="Enter invoice number" style="width:100%;margin-bottom:8px;">
+          <label style="display:block;font-weight:700;font-size:12px;margin:8px 0 4px;">Actual Bill Amount (₹) *</label>
+          <input id="fmActualBillAmount" required type="number" min="0.01" step="0.01" placeholder="Enter actual invoice amount" style="width:100%;margin-bottom:8px;">
+          <div style="font-size:11px;color:#065f46;margin:6px 0 10px;">QR-verified assets: ${(c.qrVerifiedAssets || []).map(a => a.tagId).join(", ") || "No QR records found"}</div>`;
+        const fileInput = area.querySelector("#fmBillUpload");
+        if (fileInput) fileInput.parentNode.insertBefore(fields, fileInput);
+      }
+    }
+
+    // Final PH e-signature appears only after QR verification and bill approval.
+    if (c.status === "FINAL PH SIGNATURE PENDING") {
+      const email = (currentUser?.email || "").trim().toLowerCase();
+      const isPH = (window.PH_EMAILS || []).some(x => x.toLowerCase() === email);
+      if (isPH || window.isAdmin) {
+        area.innerHTML = `
+          <div style="background:#ecfdf5;padding:18px;border:1px solid #86efac;border-radius:10px;">
+            <h4 style="color:#166534;margin-top:0;">Final Consolidated PH E-Signature</h4>
+            <p>All QR tags and the submitted purchase bill have been reviewed. The PH signs once for the consolidated case record.</p>
+            <button class="success" style="width:100%;font-weight:900;" onclick="window.fmFinalSignAndClose('${c.caseId}')">FINAL E-SIGN & CLOSE CASE REVIEW</button>
+          </div>`;
+      }
+    }
+  };
+
+  // HOD payment is recorded first. QR verification is the next mandatory student step.
+  window.fmRecordPayment = async function (caseId) {
+    const txn = (document.getElementById("fmTxnId")?.value || "").trim();
+    if (!txn) return alert("Enter the UTR / UPI reference. Use at least the last five digits.");
+    const mode = document.getElementById("fmPaymentMode")?.value || prompt("Payment mode (UPI / NEFT / IMPS / RTGS / Cash / Cheque):") || "UPI";
+    try {
+      const signature = fmSigned("HOD payment record");
+      await update(fmRef(`fund_workflows/${caseId}`), {
+        status: "INVENTORY VERIFICATION PENDING",
+        txnRef: txn,
+        txnLast5: txn.slice(-5),
+        paymentMode: mode,
+        hodPaymentSignature: signature,
+        hodPaymentRecordedAt: Date.now(),
+        hodSanctioned: true
+      });
+      await window.fmLogAudit(caseId, "HOD payment recorded; QR verification unlocked", `Mode: ${mode}; reference ending ${txn.slice(-5)}; signed by ${signature.name}`);
+      alert("Payment details saved. Scan and verify the asset QR tags next. Purchase bill upload will unlock only after QR verification.");
+      await window.fmOpenCase(caseId);
+    } catch (e) {
+      alert("Payment record failed: " + e.message);
+    }
+  };
+
+  // QR scan completion never closes the case. It unlocks the mandatory bill upload.
+  window.fmAttemptClosure = async function (caseId) {
+    const checked = Array.from(document.querySelectorAll(".fm-asset-check:checked"));
+    if (!checked.length) return alert("Scan and select at least one valid asset QR tag.");
+    const assets = checked.map(cb => window.fmScannedAssetsData.find(a => a.barcode === cb.value))
+      .filter(Boolean);
+    if (!assets.length) return alert("No matching inventory records were found.");
+    if (assets.some(a => Number(a.usageCount || 0) > 1)) return alert("One or more assets failed the cycle-count validation.");
+    if (!confirm(`Confirm QR verification for ${assets.length} asset(s)? The purchase bill will be required next.`)) return;
+
+    try {
+      const verified = assets.map(a => ({
+        tagId: a.barcode,
+        item: a.item || "",
+        quantity: a.qty || 1,
+        verifiedAt: Date.now()
+      }));
+      await update(fmRef(`fund_workflows/${caseId}`), {
+        status: "PURCHASE DOCUMENT PENDING",
+        qrVerifiedAssets: verified,
+        qrVerifiedAt: Date.now(),
+        qrVerifiedBy: currentUser?.email || ""
+      });
+      await window.fmLogAudit(caseId, "QR verification completed", `${verified.length} asset tag(s) verified. Purchase bill upload unlocked.`);
+      alert("QR verification successful. Now submit the original purchase bill / invoice.");
+      await window.fmOpenCase(caseId);
+    } catch (e) {
+      alert("Could not save QR verification: " + e.message);
+    }
+  };
+
+  // Require invoice number, amount and original file. This runs only after QR verification.
+  window.fmSubmitProof = async function (caseId) {
+    const c = window.fmCurrentCase || {};
+    if (!Array.isArray(c.qrVerifiedAssets) || !c.qrVerifiedAssets.length) {
+      return alert("QR verification must be completed before uploading the purchase bill.");
+    }
+    const invoiceNo = (document.getElementById("fmInvoiceNo")?.value || "").trim();
+    const billAmount = Number(document.getElementById("fmActualBillAmount")?.value);
+    const file = document.getElementById("fmBillUpload")?.files?.[0] || null;
+    if (!invoiceNo) return alert("Invoice / bill number is required.");
+    if (!Number.isFinite(billAmount) || billAmount <= 0) return alert("Enter a valid actual bill amount.");
+    if (!file && !window.fmCapturedBillBase64) return alert("Capture or upload the original purchase bill.");
+    if (file && file.type === "application/pdf" && file.size > 3 * 1024 * 1024) return alert("PDF maximum size is 3 MB.");
+    if (file && file.type.startsWith("image/") && file.size > 10 * 1024 * 1024) return alert("Image maximum size is 10 MB.");
+
+    try {
+      const signature = fmSigned("Student purchase bill submission");
+      const save = async (data, type) => {
+        await update(fmRef(`fund_workflows/${caseId}`), {
+          status: "PENDING BILL VERIFICATION",
+          billProof: data,
+          billType: type,
+          invoiceNo,
+          actualBillAmount: billAmount,
+          billSubmittedAt: Date.now(),
+          billSubmittedBy: currentUser?.email || "",
+          billSubmissionSignature: signature
+        });
+        await window.fmLogAudit(caseId, "Purchase bill submitted after QR verification", `Invoice ${invoiceNo}; ₹${billAmount}; signed by ${signature.name}`);
+        window.stopFmCamera?.();
+        alert("Purchase bill submitted. It is pending PH verification.");
+        await window.fmOpenCase(caseId);
+      };
+      if (file) {
+        const reader = new FileReader();
+        reader.onload = e => save(e.target.result, file.type).catch(err => alert(err.message));
+        reader.readAsDataURL(file);
+      } else {
+        await save(window.fmCapturedBillBase64, "image/jpeg");
+      }
+    } catch (e) {
+      alert("Bill submission failed: " + e.message);
+    }
+  };
+
+  window.fmVerifyPurchaseBill = async function (caseId, approved) {
+    const c = window.fmCurrentCase || {};
+    const comment = (document.getElementById("fmActionComment")?.value || "").trim();
+    if (!approved && !comment) return alert("A rejection reason is mandatory.");
+    if (approved && (!c.billProof || !c.invoiceNo || !(Number(c.actualBillAmount) > 0) || !(c.qrVerifiedAssets || []).length)) {
+      return alert("Cannot approve: QR verification, invoice number, bill amount and original bill are all mandatory.");
+    }
+    try {
+      let signature = null;
+      if (approved) signature = fmSigned("PH purchase bill verification");
+      await update(fmRef(`fund_workflows/${caseId}`), approved ? {
+        status: "FINAL PH SIGNATURE PENDING",
+        billVerified: true,
+        billVerifiedAt: Date.now(),
+        billVerifiedBy: currentUser?.email || "",
+        billVerificationSignature: signature
+      } : {
+        status: "PURCHASE DOCUMENT PENDING",
+        billVerified: false,
+        billProof: null,
+        billType: null
+      });
+      await window.fmLogAudit(caseId, approved ? "Purchase bill verified; final PH signature pending" : "Purchase bill rejected; resubmission required", comment);
+      alert(approved ? "Bill verified. One final consolidated PH signature is now required." : "Bill rejected. Student must upload the corrected bill.");
+      await window.fmOpenCase(caseId);
+    } catch (e) {
+      alert("Bill review failed: " + e.message);
+    }
+  };
+
+  window.fmFinalSignAndClose = async function (caseId) {
+    const c = window.fmCurrentCase || {};
+    if (!c.billVerified || !(c.qrVerifiedAssets || []).length || !c.billProof) {
+      return alert("Cannot close: QR verification and approved purchase bill are mandatory.");
+    }
+    try {
+      const signature = fmSigned("Final consolidated PH case closure review");
+      await update(fmRef(`fund_workflows/${caseId}`), {
+        status: "CASE CLOSED",
+        finalPhSignature: signature,
+        closedAt: Date.now()
+      });
+      await window.fmLogAudit(caseId, "Final consolidated PH e-signature; case review closed", `Signed by ${signature.name}`);
+      alert("Final consolidated signature saved. Case review closed.");
+      await window.fmOpenCase(caseId);
+    } catch (e) {
+      alert("Final signature failed: " + e.message);
+    }
+  };
+
+  // Deletion is available only before HOD sanction. A sanctioned case is immutable.
+  window.fmDeleteCase = async function (caseId) {
+    const snap = await get(fmRef(`fund_workflows/${caseId}`));
+    if (!snap.exists()) return alert("Case not found.");
+    const c = snap.val();
+    const locked = !!c.hodSanctioned || [
+      "PAYMENT PENDING", "INVENTORY VERIFICATION PENDING", "PURCHASE DOCUMENT PENDING",
+      "PENDING BILL VERIFICATION", "FINAL PH SIGNATURE PENDING", "CASE CLOSED"
+    ].includes(c.status);
+    if (locked) return alert("Deletion is blocked after HOD sanction. The case and all evidence must be preserved.");
+    if (!window.isAdmin && !(window.PH_EMAILS || []).includes((currentUser?.email || "").toLowerCase())) {
+      return alert("Only authorised PH/Admin can delete an unsanctioned case.");
+    }
+    if (!confirm(`Permanently delete unsanctioned case ${caseId}?`)) return;
+    try {
+      await remove(fmRef(`fund_workflows/${caseId}`));
+      alert("Unsanctioned case deleted.");
+      window.fmShowView("dashboard");
+    } catch (e) {
+      alert("Delete failed: " + e.message);
+    }
+  };
+})();
+</script>
+
+<script>
+/* Additional MRPSP workflow stages: one vendor, HOD sanction, PH receipt confirmation. */
+(function () {
+  const refFM = p => projectAwareRef(p);
+  const priorOpen = window.fmOpenCase;
+  window.fmOpenCase = async function(caseId) {
+    await priorOpen.call(this, caseId);
+    const c = window.fmCurrentCase || {};
+    const area = document.getElementById("fmCaseActionArea");
+    if (!area) return;
+
+    if (c.status === "QUOTATION PENDING" && (c.applicantUid === currentUser?.uid || window.isAdmin)) {
+      area.innerHTML = `
+        <section style="padding:16px;background:#eff6ff;border:1px solid #bfdbfe;border-radius:10px;">
+          <h4 style="color:#1d4ed8;margin-top:0;">Single Selected Vendor & Quotation</h4>
+          <p style="font-size:12px;">Only one vendor is permitted. Revised quotations, if any, must be from this same vendor.</p>
+          <input id="fmVendorName" placeholder="Vendor name" value="${(c.vendorName||"").replace(/"/g,"&quot;")}">
+          <input id="fmVendorContact" placeholder="Contact person" value="${(c.vendorContact||"").replace(/"/g,"&quot;")}">
+          <input id="fmVendorPhone" placeholder="Phone / email" value="${(c.vendorPhone||"").replace(/"/g,"&quot;")}">
+          <input id="fmVendorAddress" placeholder="Vendor address" value="${(c.vendorAddress||"").replace(/"/g,"&quot;")}">
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+            <input id="fmQuoteNo" placeholder="Quotation number" value="${(c.quoteNo||"").replace(/"/g,"&quot;")}">
+            <input id="fmQuoteDate" type="date" value="${c.quoteDate||""}">
+            <input id="fmQuoteAmount" type="number" min="0.01" step="0.01" placeholder="Quoted amount ₹" value="${c.quoteAmount||c.totalAmount||""}">
+            <input id="fmQuoteFile" type="file" accept="application/pdf,image/*">
+          </div>
+          <button class="info" style="width:100%;margin-top:10px;" onclick="window.fmSubmitSingleVendorQuote('${caseId}')">SUBMIT QUOTATION TO HOD</button>
+        </section>`;
+    }
+
+    if (c.status === "PENDING HOD APPROVAL" && (window.isAdmin || (window.HOD_EMAILS||[]).includes((currentUser?.email||"").toLowerCase()))) {
+      const detail = document.createElement("div");
+      detail.style.cssText = "padding:12px;background:#f0f9ff;border:1px solid #bae6fd;border-radius:8px;margin-bottom:12px;";
+      detail.innerHTML = `<b>Selected vendor:</b> ${c.vendorName||"Not entered"}<br><b>Quotation:</b> ${c.quoteNo||"N/A"} · ${c.quoteDate||""}<br><b>Quoted amount:</b> ₹${Number(c.quoteAmount||0).toLocaleString("en-IN")}<br>${c.quoteProof ? `<a href="${c.quoteProof}" target="_blank" download="Quotation_${caseId}">Open quotation document</a>` : "<b style='color:#b91c1c'>Quotation file missing</b>"}`;
+      area.prepend(detail);
+    }
+
+    if (c.status === "PH RECEIPT CONFIRMATION PENDING" && (window.isAdmin || (window.PH_EMAILS||[]).includes((currentUser?.email||"").toLowerCase()))) {
+      area.innerHTML = `<div style="padding:16px;background:#ecfdf5;border:1px solid #a7f3d0;border-radius:10px;">
+        <h4 style="color:#065f46;margin-top:0;">PH Terminal · Confirm Receipt</h4>
+        <p>Payment mode: <b>${c.paymentMode||"N/A"}</b><br>HOD UTR last 5: <b>${c.txnLast5||"N/A"}</b><br>Amount: <b>₹${Number(c.quoteAmount||c.totalAmount||0).toLocaleString("en-IN")}</b></p>
+        <label>Enter UPI / bank reference last 5 digits</label>
+        <input id="fmReceiptLast5" maxlength="5" inputmode="numeric" placeholder="Last 5 digits">
+        <button class="success" style="width:100%;margin-top:10px;" onclick="window.fmConfirmProjectReceipt('${caseId}')">MATCH · E-SIGN · CREDIT PROJECT FUNDS</button>
+      </div>`;
+    }
+  };
+
+  window.fmSubmitSingleVendorQuote = async function(caseId) {
+    const vendorName = document.getElementById("fmVendorName")?.value.trim();
+    const quoteNo = document.getElementById("fmQuoteNo")?.value.trim();
+    const quoteAmount = Number(document.getElementById("fmQuoteAmount")?.value);
+    const file = document.getElementById("fmQuoteFile")?.files?.[0];
+    if (!vendorName || !quoteNo || !(quoteAmount > 0) || !file) return alert("Vendor, quotation number, amount and quotation file are required.");
+    if (file.size > 10*1024*1024) return alert("Quotation file must be 10 MB or smaller.");
+    const sign = prompt("E-sign the quotation submission by typing your registered full name.");
+    const expected = String(currentUser?.name || currentUser?.displayName || currentUser?.email || "").trim();
+    if (!sign || sign.trim().toLowerCase() !== expected.toLowerCase()) return alert("Signature did not match the logged-in account.");
+    const reader = new FileReader();
+    reader.onload = async e => {
+      try {
+        await update(refFM(`fund_workflows/${caseId}`), {
+          status:"PENDING HOD APPROVAL",
+          vendorName,
+          vendorContact:document.getElementById("fmVendorContact")?.value.trim()||"",
+          vendorPhone:document.getElementById("fmVendorPhone")?.value.trim()||"",
+          vendorAddress:document.getElementById("fmVendorAddress")?.value.trim()||"",
+          quoteNo,
+          quoteDate:document.getElementById("fmQuoteDate")?.value||"",
+          quoteAmount,
+          quoteProof:e.target.result,
+          quoteType:file.type,
+          quoteSignature:{name:sign.trim(),uid:currentUser?.uid||"",email:currentUser?.email||"",timestamp:Date.now()}
+        });
+        await window.fmLogAudit(caseId,"Single-vendor quotation submitted",`${vendorName}; ${quoteNo}; ₹${quoteAmount}; signed by ${sign.trim()}`);
+        alert("Quotation submitted to HOD.");
+        await window.fmOpenCase(caseId);
+      } catch(err) { alert("Quotation submission failed: "+err.message); }
+    };
+    reader.readAsDataURL(file);
+  };
+
+  // Intercept existing PH/HOD status buttons so the sequence cannot skip the quote stage.
+  const oldAdvance = window.fmAdvanceCase;
+  window.fmAdvanceCase = async function(caseId,newStatus) {
+    const c = window.fmCurrentCase || {};
+    const comment = document.getElementById("fmActionComment")?.value.trim() || "";
+    if (newStatus === "PENDING HOD APPROVAL" && c.status === "UNDER PROJECT HEAD REVIEW") {
+      if (!(c.items||[]).length || !c.items.every(it=>it.phStatus==="PASSED")) return alert("Every requested item must PASS before the PH can sign.");
+      const sign = prompt("Consolidated PH e-signature. Type your registered full name.");
+      const expected = String(currentUser?.name || currentUser?.displayName || currentUser?.email || "").trim();
+      if (!sign || sign.trim().toLowerCase() !== expected.toLowerCase()) return alert("Signature did not match the logged-in account.");
+      await update(refFM(`fund_workflows/${caseId}`),{status:"QUOTATION PENDING",phConsolidatedSignature:{name:sign.trim(),uid:currentUser?.uid||"",email:currentUser?.email||"",timestamp:Date.now()}});
+      await window.fmLogAudit(caseId,"All items passed; consolidated PH signature recorded","Signed by "+sign.trim());
+      await window.fmOpenCase(caseId);
+      return;
+    }
+    if (newStatus === "PAYMENT PENDING" && c.status === "PENDING HOD APPROVAL") {
+      if (!c.vendorName || !c.quoteProof || !(Number(c.quoteAmount)>0)) return alert("HOD cannot sanction without the single-vendor quotation and amount.");
+      const sign = prompt("HOD sanction e-signature. Type your registered full name.");
+      const expected = String(currentUser?.name || currentUser?.displayName || currentUser?.email || "").trim();
+      if (!sign || sign.trim().toLowerCase() !== expected.toLowerCase()) return alert("Signature did not match the logged-in account.");
+      await update(refFM(`fund_workflows/${caseId}`),{status:"PAYMENT PENDING",hodSanctioned:true,hodSanctionedAt:Date.now(),hodSanctionSignature:{name:sign.trim(),uid:currentUser?.uid||"",email:currentUser?.email||"",timestamp:Date.now()}});
+      await window.fmLogAudit(caseId,"HOD sanctioned single-vendor quotation",comment+" · Signed by "+sign.trim());
+      await window.fmOpenCase(caseId);
+      return;
+    }
+    return oldAdvance.call(this,caseId,newStatus);
+  };
+
+  // Payment confirmation goes to PH receipt matching, not directly to inventory.
+  const priorRecordPayment = window.fmRecordPayment;
+  window.fmRecordPayment = async function(caseId) {
+    const raw = (document.getElementById("fmTxnId")?.value||"").trim();
+    const mode = document.getElementById("fmPaymentMode")?.value || prompt("Payment mode (UPI/NEFT/IMPS/RTGS/Cash/Cheque)") || "UPI";
+    if (raw.length < 5) return alert("Enter a UTR/reference with at least five characters.");
+    const sign = prompt("HOD payment e-signature. Type your registered full name.");
+    const expected = String(currentUser?.name || currentUser?.displayName || currentUser?.email || "").trim();
+    if (!sign || sign.trim().toLowerCase() !== expected.toLowerCase()) return alert("Signature did not match the logged-in account.");
+    try {
+      await update(refFM(`fund_workflows/${caseId}`),{
+        status:"PH RECEIPT CONFIRMATION PENDING",
+        txnRef:raw,txnLast5:raw.slice(-5),paymentMode:mode,
+        hodPaymentSignature:{name:sign.trim(),uid:currentUser?.uid||"",email:currentUser?.email||"",timestamp:Date.now()},
+        hodPaymentRecordedAt:Date.now(),hodSanctioned:true
+      });
+      await window.fmLogAudit(caseId,"HOD payment recorded; PH receipt confirmation pending",`Mode ${mode}; reference ending ${raw.slice(-5)}; signed by ${sign.trim()}`);
+      await window.fmOpenCase(caseId);
+    } catch(e) { alert("Payment recording failed: "+e.message); }
+  };
+
+  window.fmConfirmProjectReceipt = async function(caseId) {
+    const c = window.fmCurrentCase || {};
+    const last5 = (document.getElementById("fmReceiptLast5")?.value||"").trim();
+    if (!/^\d{5}$/.test(last5)) return alert("Enter exactly five digits.");
+    if (last5 !== String(c.txnLast5||"")) return alert("Reference mismatch. Project Funds were not credited.");
+    const sign = prompt("PH receipt confirmation e-signature. Type your registered full name.");
+    const expected = String(currentUser?.name || currentUser?.displayName || currentUser?.email || "").trim();
+    if (!sign || sign.trim().toLowerCase() !== expected.toLowerCase()) return alert("Signature did not match the logged-in account.");
+    const amount = Number(c.quoteAmount||c.totalAmount||0);
+    if (!(amount>0)) return alert("Invalid amount.");
+    try {
+      await push(refFM("finance"),{
+        type:"CREDIT",amount,desc:`HOD sanctioned funds received · ${caseId} · ${c.vendorName||""}`,
+        status:"Approved",mode:`${c.paymentMode||"Payment"} · UTR last 5 ${last5}`,
+        by:sign.trim(),timestamp:Date.now(),caseId,
+        receiptSignature:{name:sign.trim(),uid:currentUser?.uid||"",email:currentUser?.email||"",timestamp:Date.now()}
+      });
+      await update(refFM(`fund_workflows/${caseId}`),{
+        status:"INVENTORY VERIFICATION PENDING",fundsReceived:true,
+        receiptLast5:last5,
+        phReceiptSignature:{name:sign.trim(),uid:currentUser?.uid||"",email:currentUser?.email||"",timestamp:Date.now()}
+      });
+      await window.fmLogAudit(caseId,"PH matched receipt reference and credited Project Funds",`₹${amount}; last five digits matched; signed by ${sign.trim()}`);
+      alert("Receipt matched. Project Funds credited. Student can now complete QR verification.");
+      await window.fmOpenCase(caseId);
+    } catch(e) { alert("Receipt confirmation failed: "+e.message); }
+  };
+})();
+</script>
+
+<script>
 (function(){
- const ref=id=>projectAwareRef(`fund_workflows/${id}`), stamp=()=>Date.now();
- const legacySignaturePad=window.fmOpenSignaturePad;
- const uid=()=>auth.currentUser?.uid||currentUser?.uid||'';
- const email=()=>String(auth.currentUser?.email||currentUser?.email||'').toLowerCase();
- const name=()=>currentUser?.name||auth.currentUser?.displayName||auth.currentUser?.email||'Authenticated User';
- const isHOD=()=>Array.isArray(window.HOD_EMAILS)&&window.HOD_EMAILS.some(x=>String(x).toLowerCase()===email());
- const isPH=()=>Array.isArray(window.PH_EMAILS)&&window.PH_EMAILS.some(x=>String(x).toLowerCase()===email());
- const isAdmin=()=>window.isAdmin===true||window.isAdmin===1;
- const read=async id=>{const s=await get(ref(id));if(!s.exists())throw Error('Case not found');return s.val()};
- const audit=(id,action,comment,extra={})=>push(projectAwareRef(`fund_workflows/${id}/audit`),{action,comment,by:name(),uid:uid(),timestamp:stamp(),...extra});
- const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
- const isPaid=c=>!!c.disbursedAt||!!c.hodFundReleasedAt||Object.values(c.purchases||{}).some(x=>x.status==='APPROVED'||x.financeLedgerEntryKey)||Object.values(c.contributions||{}).some(x=>x.status==='APPROVED'||x.creditEntryKey);
- async function approvalMode(caseId, role, docRef, status='APPROVED'){
-   const mode=prompt('Choose approval mode:\n1 = Batch electronic signature\n2 = Admin PIN\n3 = Face / device biometric verification');
-   if(mode==='1'){
-     await legacySignaturePad(caseId,role,docRef,status);
-     const c=await read(caseId);const ok=Object.values(c.signatures||{}).some(x=>x.documentRef===docRef&&x.signatoryUid===uid()&&x.status===status);
-     if(!ok)throw Error('Signature was not recorded.');return 'BATCH_E_SIGNATURE';
-   }
-   if(mode==='2'){
-     if(typeof window.mrpspVerifyAdminPin!=='function')throw Error('Admin PIN verification is not connected to a trusted server-side verifier. Configure mrpspVerifyAdminPin before enabling PIN approval.');
-     const pin=prompt('Enter your personal admin PIN:');if(!pin)throw Error('PIN cancelled.');
-     const ok=await window.mrpspVerifyAdminPin({pin,caseId,documentRef:docRef,uid:uid(),role});if(!ok)throw Error('PIN verification failed.');await push(projectAwareRef(`fund_workflows/${caseId}/signatures`),{role,documentRef:docRef,status,signatoryUid:uid(),signatoryName:name(),designation:currentUser?.designation||role,approvalMode:'ADMIN_PIN',timestamp:stamp()});return 'ADMIN_PIN';
-   }
-   if(mode==='3'){
-     if(typeof window.mrpspVerifyFace!=='function')throw Error('Face/device biometric verification is not configured. Connect a trusted WebAuthn/biometric verifier first.');
-     const ok=await window.mrpspVerifyFace({caseId,documentRef:docRef,uid:uid(),role});if(!ok)throw Error('Biometric verification failed.');await push(projectAwareRef(`fund_workflows/${caseId}/signatures`),{role,documentRef:docRef,status,signatoryUid:uid(),signatoryName:name(),designation:currentUser?.designation||role,approvalMode:'FACE_OR_DEVICE_BIOMETRIC',timestamp:stamp()});return 'FACE_OR_DEVICE_BIOMETRIC';
-   }
-   throw Error('Approval cancelled.');
- }
- window.fmOpenBatchApproval=async function(caseId,stage){
-   if(!isHOD())return alert('Only an HOD-level officer can complete this approval stage.');
-   const c=await read(caseId);if(c.status==='CASE CLOSED')return alert('Closed case is locked.');
-   if(stage==='ITEM_REVIEW'){
-     const rows=(c.items||[]).map((x,i)=>({i,name:x.name||x.item||x.productName||`Item ${i+1}`,decision:document.getElementById(`fmBatchItem_${i}`)?.value||'OK'}));
-     const modal=document.createElement('div');modal.id='fmBatchReview';modal.style='position:fixed;inset:0;background:#0f172acc;z-index:10090;display:grid;place-items:center;padding:16px';
-     modal.innerHTML=`<section style="background:white;border-radius:16px;padding:20px;width:min(700px,96vw);max-height:90vh;overflow:auto"><h2>Batch product review</h2><p>Mark every product OK or NOT OK, then approve once.</p>${rows.map(x=>`<label style="display:flex;justify-content:space-between;gap:12px;padding:10px;border-bottom:1px solid #ddd">${esc(x.name)}<select id="fmBatchItem_${x.i}"><option value="OK">OK</option><option value="NOT_OK">NOT OK</option></select></label>`).join('')}<p><button id="fmBatchCancel">Cancel</button> <button id="fmBatchConfirm" class="success">SUBMIT ONE BATCH APPROVAL</button></p></section>`;
-     document.body.appendChild(modal);modal.querySelector('#fmBatchCancel').onclick=()=>modal.remove();modal.querySelector('#fmBatchConfirm').onclick=async()=>{try{const decisions=rows.map(x=>({index:x.i,item:x.name,decision:modal.querySelector(`#fmBatchItem_${x.i}`).value}));const mode=await approvalMode(caseId,'HOD-level Officer',`BATCH_ITEM_REVIEW:${caseId}`,'APPROVED');await update(ref(caseId),{itemReview:{decisions,reviewedByUid:uid(),reviewedByName:name(),reviewedAt:stamp(),approvalMode:mode},status:decisions.some(x=>x.decision==='NOT_OK')?'ITEMS_REQUIRE_REVISION':'AWAITING_VENDOR_QUOTATION'});await audit(caseId,'Batch product review submitted',`${decisions.filter(x=>x.decision==='OK').length} OK; ${decisions.filter(x=>x.decision==='NOT_OK').length} NOT OK. Approval mode: ${mode}.`,{approvalMode:mode,decisions});modal.remove();await window.fmOpenCase(caseId);}catch(e){alert(e.message)}};return;
-   }
-   if(stage==='QUOTE_APPROVAL'){
-     if(!c.procurement?.vendor?.name||!c.procurement?.quotations) return alert('Vendor quotation is not uploaded yet.');
-     const id=document.getElementById('fmFinalQuoteSelect')?.value||Object.keys(c.procurement.quotations).at(-1);const q=c.procurement.quotations[id];if(!q)return alert('Quotation not found.');
-     const productChecks=(c.items||[]).map((it,i)=>({item:it.name||it.item||it.productName||`Item ${i+1}`,decision:document.getElementById(`fmQuoteProduct_${i}`)?.value||'OK'}));
-     const mode=await approvalMode(caseId,'HOD-level Officer',`HOD_QUOTATION_APPROVAL:${id}`,'APPROVED');
-     await update(projectAwareRef(`fund_workflows/${caseId}/procurement`),{finalQuotationId:id,finalQuotationApprovedAt:stamp(),finalQuotationApprovedByUid:uid(),finalQuotationApprovedByName:name(),approvalMode:mode,productDecisions:productChecks,quotationStatus:'HOD_APPROVED'});
-     await update(ref(caseId),{status:'HOD FUND RELEASE PENDING'});await audit(caseId,'Quotation and product list approved by HOD-level officer',`Quotation ${q.number||id}. Approval mode: ${mode}.`,{approvalMode:mode,quotationId:id,productDecisions:productChecks});await window.fmOpenCase(caseId);return;
-   }
-   if(stage==='FUND_RELEASE'){
-     if(c.procurement?.quotationStatus!=='HOD_APPROVED')return alert('HOD must approve the quotation first.');
-     const txn=prompt('Enter official fund release / transfer reference:');if(!txn?.trim())return;
-     const mode=await approvalMode(caseId,'HOD-level Officer',`HOD_FUND_RELEASE:${caseId}:${txn.trim()}`,'APPROVED');
-     await update(ref(caseId),{status:'PURCHASE IN PROGRESS',hodFundReleasedAt:stamp(),hodFundReleasedByUid:uid(),hodFundReleasedByName:name(),hodFundReleaseReference:txn.trim(),hodFundReleaseApprovalMode:mode});await audit(caseId,'HOD-level officer released funds',`Reference ${txn.trim()}. Approval mode: ${mode}.`,{approvalMode:mode});await window.fmOpenCase(caseId);return;
-   }
- };
- // Route legacy signature requests through one consistent approval-mode chooser.
- window.fmOpenSignaturePad=async function(caseId,role,documentRef,status='APPROVED',recordPath=''){return approvalMode(caseId,role,documentRef,status)};
- // Vendor quotation upload becomes a one-way handoff; PH cannot act after upload.
- const oldQuoteUpload=window.fmAddVendorQuotation;
- window.fmAddVendorQuotation=async function(caseId){const c=await read(caseId);if(c.procurement?.quotationSubmittedAt)return alert('Quotation has already been submitted. PH cannot edit or act after vendor quotation submission; HOD-level officer controls the next stage.');if(!isPH()&&!isAdmin())return alert('Only the Project Head can submit the vendor quotation in this stage.');await oldQuoteUpload(caseId);const fresh=await read(caseId);const qs=fresh.procurement?.quotations||{};if(Object.keys(qs).length){await update(projectAwareRef(`fund_workflows/${caseId}/procurement`),{quotationSubmittedAt:stamp(),quotationSubmittedByUid:uid(),quotationSubmittedByName:name()});await update(ref(caseId),{status:'HOD QUOTATION REVIEW'});}}
- // Final quotation approval is HOD-only and uses one selected approval method.
- window.fmApproveFinalQuotation=async function(caseId){return window.fmOpenBatchApproval(caseId,'QUOTE_APPROVAL')};
- window.fmReleaseHODFunds=async function(caseId){return window.fmOpenBatchApproval(caseId,'FUND_RELEASE')};
- // Prevent PH and ordinary admins from changing the workflow after quotation handoff.
- const oldSubmitProof=window.fmSubmitProof;window.fmSubmitProof=async function(caseId){const c=await read(caseId);if(c.procurement?.quotationSubmittedAt&&!isHOD())return alert('Quotation submitted. Only HOD-level officers may act now.');return oldSubmitProof(caseId)};
- // One common invoice/bill can be uploaded once and linked to all selected purchases.
- window.fmUploadCommonPurchaseBill=async function(caseId){const c=await read(caseId);if(!c.hodFundReleasedAt)return alert('Purchase register opens only after HOD-level fund release.');const f=document.getElementById('fmCommonPurchaseBill')?.files?.[0];if(!f)return alert('Choose the common bill file first.');if(f.size>6*1024*1024)return alert('Bill must be under 6 MB.');const ids=Object.keys(c.purchases||{}).filter(id=>document.getElementById(`fmCommonBill_${id}`)?.checked);if(!ids.length)return alert('Select the purchase rows covered by this bill.');const data=await (async()=>{const r=new FileReader();return await new Promise((ok,no)=>{r.onload=()=>ok(r.result);r.onerror=no;r.readAsDataURL(f)})})();const billId=`COMMON_${Date.now()}`;const updates={};ids.forEach(id=>updates[`fund_workflows/${caseId}/purchases/${id}/commonBillId`]=billId);updates[`fund_workflows/${caseId}/commonBills/${billId}`]={fileName:f.name,fileType:f.type,fileData:data,linkedPurchaseIds:ids,uploadedByUid:uid(),uploadedByName:name(),uploadedAt:stamp()};await update(projectAwareRef(''),updates);await audit(caseId,'Common purchase bill uploaded once',`${f.name} linked to ${ids.length} purchase rows.`,{billId,purchaseIds:ids});await window.fmOpenCase(caseId)};
- // QR scan helper: existing scanner data is the source; no OCR claim is made.
- window.fmAutofillPurchaseFromQR=function(qrValue){const rows=window.fmScannedAssetsData||[];const a=rows.find(x=>String(x.barcode||x.qr||x.assetTagId||'')===String(qrValue));if(!a)return alert('QR not found in the existing asset register. Scan or register it first.');const map={fmPurchaseName:a.item||a.name||a.productName,fmPurchaseDescription:a.description||a.specification,fmPurchaseAssetTag:a.barcode||a.assetTagId||a.qr};Object.entries(map).forEach(([id,v])=>{const el=document.getElementById(id);if(el&&v!=null)el.value=v});return a};
- // Delete the complete unpaid case tree. PH/Admin can delete before HOD fund release;
- // once HOD releases funds or any ledgered payment exists, deletion is blocked.
- const canDeleteUnpaidCase=()=>isPH()||isAdmin()||window.isAdmin===true||window.isAdmin===1||
-   (Array.isArray(window.ADMIN_EMAILS)&&window.ADMIN_EMAILS.some(x=>String(x).toLowerCase()===email()));
- window.fmCanDeleteCase=canDeleteUnpaidCase;
- window.fmDeleteCase=async function(caseId){
-   try{
-     if(!caseId)return alert('Case ID is missing.');
-     if(!canDeleteUnpaidCase())return alert('Only the Project Head or an administrator can permanently delete a case.');
-     const casePath=projectAwareRef(`fund_workflows/${caseId}`);
-     const snap=await get(casePath);if(!snap.exists())return alert('Case not found. Refresh the dashboard.');
-     const c=snap.val()||{};
-     const paid=isPaid(c);
-     const warning=paid?'\n\nWARNING: This case has fund-release or payment records. The case and every matching finance-ledger entry will also be permanently deleted. This cannot be reversed.':'';
-     if(!confirm(`PERMANENTLY DELETE CASE ${caseId}?
-
-This removes the complete case, quotations, purchase register, common bills, contributions, signatures, audit history, evidence stored in the case, and matching Office Fund finance-ledger entries.${warning}`))return;
-     const phrase=prompt(`Type DELETE ${caseId} to permanently delete everything:`);
-     if(phrase!==`DELETE ${caseId}`)return alert('Deletion cancelled.');
-     // Remove only ledger rows explicitly linked to this case, then remove the full
-     // project-aware case node. Both use the active project's existing database paths.
-     const ledgerSnap=await get(ledgerRef());
-     const ledger=ledgerSnap.exists()?(ledgerSnap.val()||{}):{};
-     const patch={};
-     Object.entries(ledger).forEach(([key,row])=>{if(row&&String(row.caseId||'')===String(caseId))patch[`finance/${key}`]=null;});
-     patch[`fund_workflows/${caseId}`]=null;
-     await update(projectAwareRef(''),patch);
-     const verify=await get(projectAwareRef(`fund_workflows/${caseId}`));
-     if(verify.exists())throw Error('Firebase still returns the case after deletion. Check write permissions for the project case path.');
-     const ledgerAfter=await get(ledgerRef());
-     if(ledgerAfter.exists()&&Object.values(ledgerAfter.val()||{}).some(row=>row&&String(row.caseId||'')===String(caseId)))throw Error('Case deleted, but one or more matching finance entries remain. Check finance write permissions.');
-     alert(`Case ${caseId}, its stored evidence and all matching Office Fund ledger entries were permanently deleted.`);
-     if(typeof window.fmShowView==='function')window.fmShowView('dashboard');else if(typeof window.fmLoadDashboard==='function')await window.fmLoadDashboard();
-   }catch(e){console.error('Office Fund case deletion failed:',e);alert(`Case deletion failed: ${e?.message||e}. Check Firebase write permission for the exact project case and finance paths.`)}
- };
-
- // One authenticated batch-signature pad for only the roles/actions available to the
- // currently signed-in person. A single captured signature is recorded against each
- // explicitly selected eligible document; it never signs for another user.
- window.fmOpenBatchSign=async function(caseId){
-   const c=await read(caseId), me=uid(); if(!me)return alert('Please sign in first.');
-   if(c.status==='CASE CLOSED')return alert('Closed case is locked.');
-   const sigs=Object.values(c.signatures||{});
-   const has=(doc,role,status='APPROVED')=>sigs.some(x=>x.documentRef===doc&&x.role===role&&x.signatoryUid===me&&x.status===status);
-   const tasks=[];
-   if(c.applicantUid===me&&!has(`CASE:${caseId}:APPLICATION`,'Applicant / Case Incharge'))tasks.push({role:'Applicant / Case Incharge',doc:`CASE:${caseId}:APPLICATION`,status:'APPROVED',label:'Applicant / student — case application'});
-   Object.entries(c.contributions||{}).forEach(([id,x])=>{if(x.teacherUid===me&&x.status==='PENDING'&&!has(`CONTRIBUTION:${id}`,'Contributing Teacher','SUBMITTED'))tasks.push({role:'Contributing Teacher',doc:`CONTRIBUTION:${id}`,status:'SUBMITTED',recordPath:`contributions/${id}`,label:`Teacher contribution — ₹${money(x.amount).toLocaleString('en-IN')}`});});
-   if((isHOD()||isOfficeAdmin())&&!has(`CASE_APPROVAL:${caseId}`,'Approving Teacher'))tasks.push({role:'Approving Teacher',doc:`CASE_APPROVAL:${caseId}`,status:'APPROVED',label:'Teacher / HOD — case approval'});
-   if((isPH()||isOfficeAdmin())&&!has(`CASE_APPROVAL:${caseId}`,'Project Head / Admin'))tasks.push({role:'Project Head / Admin',doc:`CASE_APPROVAL:${caseId}`,status:'APPROVED',label:'Project Head / administrator — case approval'});
-   if(!tasks.length)return alert('There are no pending signature actions available for your account on this case.');
-   document.getElementById('fmBatchSignModal')?.remove();
-   const m=document.createElement('div');m.id='fmBatchSignModal';m.style='position:fixed;inset:0;z-index:10120;background:#0f172acc;display:grid;place-items:center;padding:14px';
-   m.innerHTML=`<section style="background:#fff;border-radius:18px;padding:20px;width:min(720px,96vw);max-height:92vh;overflow:auto;box-shadow:0 24px 70px #0005"><div style="display:flex;justify-content:space-between;gap:12px;align-items:center"><div><div style="font-size:11px;font-weight:800;letter-spacing:1px;color:#2563eb">MRPSP • SECURE APPROVAL</div><h2 style="margin:4px 0">One Batch Signature</h2><p style="margin:0;color:#64748b;font-size:13px">Your account: <b>${esc(name())}</b> • ${esc(email())}</p></div><button id="fmBatchSignClose" type="button">CLOSE</button></div><p style="font-size:13px;color:#475569">Only actions permitted for your signed-in role are shown. Select the records you want to sign together.</p><div style="display:grid;gap:8px">${tasks.map((t,i)=>`<label style="display:flex;gap:10px;align-items:flex-start;padding:12px;border:1px solid #dbe3ef;border-radius:10px"><input type="checkbox" data-task="${i}" checked style="margin-top:3px"><span><b>${esc(t.label)}</b><small style="display:block;color:#64748b">${esc(t.role)}</small></span></label>`).join('')}</div><h3 style="font-size:14px;margin:18px 0 8px">Draw once to sign selected records</h3><canvas id="fmBatchSignCanvas" width="900" height="240" style="width:100%;height:160px;border:2px solid #94a3b8;border-radius:10px;touch-action:none;background:#fff"></canvas><div style="display:flex;gap:8px;flex-wrap:wrap;margin:8px 0"><button type="button" id="fmBatchSignClear">CLEAR</button><label style="font-size:12px;display:flex;align-items:center;gap:7px"><input id="fmBatchSignConsent" type="checkbox"> I confirm this is my own signature and approve each selected record.</label></div><p id="fmBatchSignError" style="color:#b91c1c;font-size:12px"></p><div style="display:flex;justify-content:flex-end;gap:8px"><button type="button" id="fmBatchSignCancel">CANCEL</button><button type="button" id="fmBatchSignSave" class="success">SIGN SELECTED RECORDS ONCE</button></div></section>`;
-   document.body.appendChild(m);
-   const canvas=m.querySelector('#fmBatchSignCanvas'),ctx=canvas.getContext('2d');ctx.strokeStyle='#102a43';ctx.lineWidth=5;ctx.lineCap='round';ctx.lineJoin='round';let drawing=false,drew=false;
-   const pos=e=>{const r=canvas.getBoundingClientRect(),pt=e;return{x:(pt.clientX-r.left)*canvas.width/r.width,y:(pt.clientY-r.top)*canvas.height/r.height}};
-   canvas.onpointerdown=e=>{e.preventDefault();drawing=true;const q=pos(e);ctx.beginPath();ctx.moveTo(q.x,q.y);canvas.setPointerCapture?.(e.pointerId)};
-   canvas.onpointermove=e=>{if(!drawing)return;e.preventDefault();const q=pos(e);ctx.lineTo(q.x,q.y);ctx.stroke();drew=true};
-   canvas.onpointerup=canvas.onpointercancel=()=>drawing=false;
-   const close=()=>m.remove();m.querySelector('#fmBatchSignClose').onclick=close;m.querySelector('#fmBatchSignCancel').onclick=close;
-   m.querySelector('#fmBatchSignClear').onclick=()=>{ctx.clearRect(0,0,canvas.width,canvas.height);drew=false};
-   m.querySelector('#fmBatchSignSave').onclick=async()=>{
-     const chosen=tasks.filter((t,i)=>m.querySelector(`[data-task="${i}"]`).checked),err=m.querySelector('#fmBatchSignError'),btn=m.querySelector('#fmBatchSignSave');
-     if(!chosen.length){err.textContent='Select at least one permitted record.';return}if(!drew){err.textContent='Draw your signature first.';return}if(!m.querySelector('#fmBatchSignConsent').checked){err.textContent='Please confirm the batch signature.';return}
-     btn.disabled=true;btn.textContent='SAVING…';
-     try{
-       const latest=await read(caseId);if(latest.status==='CASE CLOSED')throw Error('Case is closed.');
-       const sigData=canvas.toDataURL('image/png'),now=stamp(),created=[];
-       for(const t of chosen){
-         const duplicate=Object.values(latest.signatures||{}).some(x=>x.documentRef===t.doc&&x.role===t.role&&x.signatoryUid===me&&x.status===t.status);
-         if(duplicate)continue;
-         const sr=push(projectAwareRef(`fund_workflows/${caseId}/signatures`));
-         await set(sr,{signatoryUid:me,signatoryName:name(),email:email(),designation:currentUser?.designation||currentUser?.role||t.role,role:t.role,signatureData:sigData,method:'BATCH_ELECTRONIC_SIGNATURE',approvalMode:'BATCH_E_SIGNATURE',date:new Date(now).toISOString().slice(0,10),timestamp:now,caseId,documentRef:t.doc,status:t.status,batchSignature:true,batchId:`BATCH_${caseId}_${me}_${now}`});
-         if(t.recordPath)await update(projectAwareRef(`fund_workflows/${caseId}/${t.recordPath}`),{signatureKey:sr.key,signatureStatus:t.status,signatureAt:now,signatureUid:me});
-         created.push(t);
-       }
-       await audit(caseId,'Batch electronic signature recorded',`${created.length} records signed in one batch by ${name()}.`,{approvalMode:'BATCH_E_SIGNATURE',documentRefs:created.map(x=>x.doc)});
-       close();await window.fmOpenCase(caseId);
-     }catch(e){err.textContent=e.message||String(e);btn.disabled=false;btn.textContent='SIGN SELECTED RECORDS ONCE'}
-   };
- };
- // Add a compact stage panel to the existing case screen without replacing its layout.
- const oldOpen=window.fmOpenCase;window.fmOpenCase=async function(caseId){await oldOpen(caseId);try{const c=await read(caseId);const sigSection=document.querySelector('#fmOfficeExtension details:nth-of-type(4)');if(sigSection){sigSection.querySelectorAll('button').forEach(b=>{if(/^SIGN AS /i.test((b.textContent||'').trim()))b.remove()});const actions=sigSection.querySelector('div[style*=flex]');if(actions&&!actions.querySelector('#fmOpenBatchSignBtn')&&!c.status?.includes('CLOSED')){const b=document.createElement('button');b.id='fmOpenBatchSignBtn';b.className='success';b.textContent='✍ SIGN ALL ELIGIBLE ITEMS — ONE BATCH SIGNATURE';b.onclick=()=>window.fmOpenBatchSign(caseId);actions.prepend(b)}}document.querySelectorAll('button').forEach(b=>{if((b.textContent||'').includes('REQUEST AUTHORISED CASE DELETION')){b.style.display=canDeleteUnpaidCase()?'':'none';b.textContent='🗑 PERMANENTLY DELETE COMPLETE CASE'}});const host=document.getElementById('fmCaseMetadata');if(!host)return;document.getElementById('fmStreamlinedPanel')?.remove();const panel=document.createElement('section');panel.id='fmStreamlinedPanel';panel.style='margin:14px 0;padding:14px;border:1px solid #cbd5e1;border-radius:12px;background:#f8fafc';const controls=[];if(isHOD()&&!c.itemReview?.reviewedAt)controls.push(`<button class="info" onclick="fmOpenBatchApproval('${esc(caseId)}','ITEM_REVIEW')">BATCH REVIEW PRODUCTS</button>`);if(isHOD()&&c.procurement?.quotationSubmittedAt&&c.procurement?.quotationStatus!=='HOD_APPROVED'){controls.push(`<div style="width:100%;padding:10px;background:white;border:1px solid #dbe3ec;border-radius:9px"><b>Product-wise quotation check</b>${(c.items||[]).map((it,i)=>`<label style="display:flex;justify-content:space-between;gap:10px;padding:6px;border-bottom:1px solid #eee">${esc(it.name||it.item||it.productName||`Item ${i+1}`)}<select id="fmQuoteProduct_${i}"><option value="OK">OK</option><option value="NOT_OK">NOT OK</option></select></label>`).join('')}</div>`);controls.push(`<button class="success" onclick="fmOpenBatchApproval('${esc(caseId)}','QUOTE_APPROVAL')">APPROVE QUOTATION — ONE APPROVAL</button>`)}if(isHOD()&&c.procurement?.quotationStatus==='HOD_APPROVED'&&!c.hodFundReleasedAt)controls.push(`<button class="success" onclick="fmReleaseHODFunds('${esc(caseId)}')">RELEASE FUNDS</button>`);if(c.hodFundReleasedAt){controls.push(`<span style="color:#166534;font-weight:700">HOD FUND RELEASED — PURCHASE REGISTER ACTIVE</span>`);controls.push(`<div style="width:100%;padding:10px;background:white;border:1px solid #dbe3ec;border-radius:9px"><b>One common bill for multiple purchase rows?</b><p style="font-size:12px">Select the rows covered by the same invoice, then upload the bill once.</p>${Object.entries(c.purchases||{}).map(([id,x])=>`<label style="display:block;padding:4px"><input type="checkbox" id="fmCommonBill_${esc(id)}"> ${esc(x.productName||x.itemName||id)} — ${esc(x.invoiceNumber||'Invoice pending')}</label>`).join('')}<input type="file" id="fmCommonPurchaseBill" accept="application/pdf,image/*"><button class="info" onclick="fmUploadCommonPurchaseBill('${esc(caseId)}')">UPLOAD ONE COMMON BILL</button></div>`)}panel.innerHTML=`<b>Streamlined approval timeline</b><p style="font-size:12px;color:#475569">Project request → PH/vendor quotation handoff → HOD product & quotation approval → HOD fund release → purchase register.</p><div style="display:flex;gap:8px;flex-wrap:wrap">${controls.join(' ')||'<span>Waiting for the next authorised workflow action.</span>'}</div><p style="font-size:11px;color:#64748b">Approval methods: batch electronic signature; PIN or device biometric only when a trusted verifier is configured. The approval method is written to the audit trail and report.</p></section>`;host.appendChild(panel)}catch(e){console.warn('Streamlined panel:',e)}};
+  const oldPrint = window.generateCaseFilePrint;
+  window.generateCaseFilePrint = async function(caseId){
+    await oldPrint.call(this,caseId);
+    const c = window.fmCurrentCase || {};
+    const wrap = document.querySelector("#printableReportContainer .invoice-wrapper");
+    if(!wrap) return;
+    const tags = (c.qrVerifiedAssets||[]).map(a=>`<tr><td>${a.tagId||""}</td><td>${a.item||""}</td><td>${a.quantity||1}</td></tr>`).join("");
+    const money = n => "₹"+Number(n||0).toLocaleString("en-IN");
+    const section = document.createElement("section");
+    section.style.cssText="font-family:Arial,sans-serif;font-size:12pt;color:#111;margin-top:35px;page-break-inside:avoid;";
+    section.innerHTML=`
+      <h2 style="border-bottom:2px solid #111;padding-bottom:8px;">CONSOLIDATED PROCUREMENT & FINANCIAL ANNEXURE</h2>
+      <h3>Single Selected Vendor & Approved Quotation</h3>
+      <p><b>Vendor:</b> ${c.vendorName||"N/A"} | <b>Contact:</b> ${c.vendorContact||"N/A"} | <b>Phone/email:</b> ${c.vendorPhone||"N/A"}<br>
+      <b>Address:</b> ${c.vendorAddress||"N/A"}<br><b>Quotation No:</b> ${c.quoteNo||"N/A"} | <b>Date:</b> ${c.quoteDate||"N/A"} | <b>Quoted amount:</b> ${money(c.quoteAmount)}</p>
+      <h3>QR / Asset Tag Verification</h3>
+      <table style="width:100%;border-collapse:collapse;" border="1" cellpadding="6"><thead><tr><th>Asset Tag ID</th><th>Asset</th><th>Qty</th></tr></thead><tbody>${tags||"<tr><td colspan='3'>No QR verification record</td></tr>"}</tbody></table>
+      <h3>Purchase Bill / Invoice</h3>
+      <p><b>Invoice No:</b> ${c.invoiceNo||"N/A"} | <b>Actual bill amount:</b> ${money(c.actualBillAmount)}<br>
+      <b>Bill uploaded:</b> ${c.billProof?"Yes, original file retained in case record":"No"} | <b>Bill verified:</b> ${c.billVerified?"Yes":"No"}</p>
+      <h3>Payment & Fund Confirmation</h3>
+      <p><b>Payment mode:</b> ${c.paymentMode||"N/A"} | <b>HOD UTR last 5:</b> ${c.txnLast5||"N/A"} | <b>PH matched last 5:</b> ${c.receiptLast5||"N/A"}<br>
+      <b>Sanctioned amount:</b> ${money(c.quoteAmount||c.totalAmount)} | <b>Receipt credited to Project Funds:</b> ${c.fundsReceived?"Yes":"Pending"}</p>
+      <h3>Electronic Sign-off Register</h3>
+      <table style="width:100%;border-collapse:collapse;" border="1" cellpadding="6">
+        <tr><th>Stage</th><th>Signatory</th><th>Timestamp</th></tr>
+        <tr><td>PH consolidated item review</td><td>${c.phConsolidatedSignature?.name||"N/A"}</td><td>${c.phConsolidatedSignature?.timestamp?new Date(c.phConsolidatedSignature.timestamp).toLocaleString("en-IN"):"N/A"}</td></tr>
+        <tr><td>Quotation submission</td><td>${c.quoteSignature?.name||"N/A"}</td><td>${c.quoteSignature?.timestamp?new Date(c.quoteSignature.timestamp).toLocaleString("en-IN"):"N/A"}</td></tr>
+        <tr><td>HOD sanction</td><td>${c.hodSanctionSignature?.name||"N/A"}</td><td>${c.hodSanctionSignature?.timestamp?new Date(c.hodSanctionSignature.timestamp).toLocaleString("en-IN"):"N/A"}</td></tr>
+        <tr><td>HOD payment record</td><td>${c.hodPaymentSignature?.name||"N/A"}</td><td>${c.hodPaymentSignature?.timestamp?new Date(c.hodPaymentSignature.timestamp).toLocaleString("en-IN"):"N/A"}</td></tr>
+        <tr><td>PH receipt confirmation</td><td>${c.phReceiptSignature?.name||"N/A"}</td><td>${c.phReceiptSignature?.timestamp?new Date(c.phReceiptSignature.timestamp).toLocaleString("en-IN"):"N/A"}</td></tr>
+        <tr><td>Bill verification</td><td>${c.billVerificationSignature?.name||"N/A"}</td><td>${c.billVerificationSignature?.timestamp?new Date(c.billVerificationSignature.timestamp).toLocaleString("en-IN"):"N/A"}</td></tr>
+        <tr><td>Final PH signature</td><td>${c.finalPhSignature?.name||"N/A"}</td><td>${c.finalPhSignature?.timestamp?new Date(c.finalPhSignature.timestamp).toLocaleString("en-IN"):"N/A"}</td></tr>
+      </table>
+      <p style="margin-top:18px;font-size:10pt;"><b>Evidence retention:</b> Original quotation, purchase bill and payment evidence remain attached to the case record. This printout is a consolidated summary; it does not replace the original uploaded files.</p>`;
+    wrap.appendChild(section);
+  };
 })();
 </script>
 </body>
