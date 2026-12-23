@@ -21698,21 +21698,97 @@ window.mrpspDownloadPaidReceipt=function(requestKey){
 /* MRPSP Office Fund Workflow update: QR verification must precede bill submission. */
 (function () {
   const fmRef = (path) => projectAwareRef(path);
-  const fmSigned = (purpose) => {
-    const typed = prompt(purpose + "\nType your full registered name to e-sign.");
-    if (!typed || !typed.trim()) throw new Error("Electronic signature is required.");
-    const expected = String(currentUser?.name || currentUser?.displayName || currentUser?.email || "").trim();
-    if (expected && typed.trim().toLowerCase() !== expected.toLowerCase()) {
-      throw new Error("The signature name must match the logged-in account.");
-    }
-    return {
-      name: typed.trim(),
-      uid: currentUser?.uid || "",
-      email: currentUser?.email || "",
-      timestamp: Date.now(),
-      method: "authenticated typed e-sign confirmation"
+  const fmSigned = async (purpose) => {
+    const authUser = window.auth?.currentUser;
+    if (!authUser) throw new Error("Please sign in before e-signing.");
+    const signerUid = authUser.uid;
+    const signerEmail = authUser.email || "";
+    const signerName = authUser.displayName || signerEmail || signerUid;
+    const overlay = document.createElement("div");
+    overlay.style.cssText = "position:fixed;inset:0;z-index:999999;background:rgba(15,23,42,.78);display:flex;align-items:center;justify-content:center;padding:14px;";
+    overlay.innerHTML = `
+      <section style="background:#fff;width:min(560px,100%);max-height:92vh;overflow:auto;border-radius:16px;padding:18px;box-shadow:0 20px 60px #0006;color:#0f172a;">
+        <h3 style="margin:0 0 6px;color:#0f766e;">E-signature required</h3>
+        <p style="font-size:13px;margin:0 0 14px;">${String(purpose).replace(/[&<>"']/g,ch=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]))}</p>
+        <p style="font-size:12px;color:#475569;margin:0 0 12px;">Choose any ONE method. No typed-name signature is accepted.</p>
+        <div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:7px;margin-bottom:14px;">
+          <button type="button" data-mode="draw" style="padding:10px 5px;background:#0f766e;color:white;border:0;border-radius:8px;font-weight:800;">✍ SIGN</button>
+          <button type="button" data-mode="face" style="padding:10px 5px;background:#1d4ed8;color:white;border:0;border-radius:8px;font-weight:800;">▣ FACE</button>
+          <button type="button" data-mode="pin" style="padding:10px 5px;background:#475569;color:white;border:0;border-radius:8px;font-weight:800;">⌑ ADMIN PIN</button>
+        </div>
+        <div data-panel="draw" style="display:none;">
+          <p style="font-size:12px;color:#475569;">Draw your physical signature below using mouse, touch or stylus.</p>
+          <canvas data-sign-canvas width="900" height="260" style="width:100%;height:150px;border:2px dashed #94a3b8;border-radius:8px;touch-action:none;background:#fff;"></canvas>
+          <button type="button" data-clear style="margin-top:7px;background:#e2e8f0;color:#0f172a;border:0;padding:8px 12px;border-radius:7px;">CLEAR</button>
+          <button type="button" data-finish-draw style="margin-top:7px;background:#047857;color:white;border:0;padding:9px 14px;border-radius:7px;font-weight:800;float:right;">USE SIGNATURE</button>
+        </div>
+        <div data-panel="face" style="display:none;">
+          <p style="font-size:12px;color:#475569;">Your face will be compared with the face template registered to your signed-in account.</p>
+          <video data-face-video autoplay muted playsinline style="width:100%;max-height:260px;background:#0f172a;border-radius:8px;"></video>
+          <button type="button" data-start-face style="margin-top:9px;background:#1d4ed8;color:white;border:0;padding:9px 14px;border-radius:7px;font-weight:800;">START CAMERA & VERIFY</button>
+        </div>
+        <div data-panel="pin" style="display:none;">
+          <p style="font-size:12px;color:#475569;">Enter the configured Admin PIN to authorise this action.</p>
+          <input data-admin-pin type="password" inputmode="numeric" autocomplete="off" placeholder="Admin PIN" style="width:100%;padding:12px;border:1px solid #94a3b8;border-radius:8px;">
+          <button type="button" data-verify-pin style="margin-top:9px;background:#334155;color:white;border:0;padding:9px 14px;border-radius:7px;font-weight:800;">VERIFY PIN</button>
+        </div>
+        <div data-status role="status" style="font-size:12px;margin-top:12px;color:#475569;min-height:18px;"></div>
+        <button type="button" data-cancel style="margin-top:12px;width:100%;padding:10px;border:1px solid #cbd5e1;border-radius:8px;background:#f8fafc;color:#334155;">CANCEL</button>
+      </section>`;
+    document.body.appendChild(overlay);
+    const $ = sel => overlay.querySelector(sel);
+    const canvas = $('[data-sign-canvas]');
+    const ctx = canvas.getContext('2d');
+    ctx.lineWidth = 5; ctx.lineCap = 'round'; ctx.lineJoin = 'round'; ctx.strokeStyle = '#111827';
+    let drawing=false, hasInk=false, stream=null, settled=false;
+    const status = (msg, good=false) => { $('[data-status]').textContent=msg; $('[data-status]').style.color=good?'#047857':'#b91c1c'; };
+    const stopStream=()=>{ if(stream){stream.getTracks().forEach(t=>t.stop());stream=null;} $('[data-face-video]').srcObject=null; };
+    const cleanup=()=>{stopStream();overlay.remove();};
+    const finish=(method,extra={})=>{if(settled)return;settled=true;cleanup();resolve({name:signerName,uid:signerUid,email:signerEmail,timestamp:Date.now(),method,...extra});};
+    let resolve, reject;
+    const promise = new Promise((res,rej)=>{resolve=res;reject=rej;});
+    const pos=e=>{const r=canvas.getBoundingClientRect();return{x:(e.clientX-r.left)*canvas.width/r.width,y:(e.clientY-r.top)*canvas.height/r.height};};
+    canvas.addEventListener('pointerdown',e=>{drawing=true;hasInk=true;canvas.setPointerCapture(e.pointerId);const q=pos(e);ctx.beginPath();ctx.moveTo(q.x,q.y);e.preventDefault();});
+    canvas.addEventListener('pointermove',e=>{if(!drawing)return;const q=pos(e);ctx.lineTo(q.x,q.y);ctx.stroke();e.preventDefault();});
+    ['pointerup','pointercancel','lostpointercapture'].forEach(ev=>canvas.addEventListener(ev,()=>drawing=false));
+    const show=mode=>{overlay.querySelectorAll('[data-panel]').forEach(el=>el.style.display=el.dataset.panel===mode?'block':'none');status('');};
+    overlay.querySelectorAll('[data-mode]').forEach(b=>b.addEventListener('click',()=>show(b.dataset.mode)));
+    $('[data-clear]').onclick=()=>{ctx.clearRect(0,0,canvas.width,canvas.height);hasInk=false;};
+    $('[data-finish-draw]').onclick=()=>{if(!hasInk)return status('Draw your signature before submitting.');finish('DRAWN_SIGNATURE',{signatureImage:canvas.toDataURL('image/png')});};
+    $('[data-start-face]').onclick=async()=>{
+      const btn=$('[data-start-face]');btn.disabled=true;btn.textContent='VERIFYING FACE…';
+      try{
+        if(!window.faceapi)throw new Error('Face verification library is unavailable.');
+        if(typeof preloadModels==='function')await preloadModels();
+        if(!modelsLoaded)throw new Error('Face recognition models could not be loaded.');
+        stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:'user'},audio:false});
+        const video=$('[data-face-video]');video.srcObject=stream;await video.play();
+        await new Promise(r=>setTimeout(r,900));
+        const detection=await faceapi.detectSingleFace(video,new faceapi.TinyFaceDetectorOptions({inputSize:224,scoreThreshold:0.5})).withFaceLandmarks().withFaceDescriptor();
+        if(!detection)throw new Error('No clear face detected. Improve lighting and try again.');
+        const snap=await get(projectAwareRef(`users/${signerUid}/faceData`));
+        const stored=snap.val();if(!stored)throw new Error('No registered face template exists for this account. Use another e-sign method or register a face first.');
+        const samples=(Array.isArray(stored)&&Array.isArray(stored[0]))?stored:[stored];
+        const matched=samples.some(sample=>Array.isArray(sample)&&sample.length===detection.descriptor.length&&faceapi.euclideanDistance(sample,detection.descriptor)<0.55);
+        if(!matched)throw new Error('Face did not match the registered face template.');
+        finish('FACE_VERIFICATION',{faceVerified:true,faceMatchThreshold:0.55});
+      }catch(e){status(e.message||String(e));btn.disabled=false;btn.textContent='START CAMERA & VERIFY';stopStream();}
     };
+    $('[data-verify-pin]').onclick=async()=>{
+      const btn=$('[data-verify-pin]');const pin=$('[data-admin-pin]').value;
+      if(!pin)return status('Enter the Admin PIN.');btn.disabled=true;btn.textContent='CHECKING…';
+      try{
+        const snap=await get(projectAwareRef('system_settings/master_pin'));
+        if(!snap.exists()||snap.val()===null||String(snap.val()).trim()==='')throw new Error('Admin PIN is not configured.');
+        if(String(pin)!==String(snap.val()))throw new Error('Incorrect Admin PIN.');
+        finish('ADMIN_PIN',{adminPinVerified:true});
+      }catch(e){status(e.message||String(e));btn.disabled=false;btn.textContent='VERIFY PIN';}
+    };
+    $('[data-cancel]').onclick=()=>{if(settled)return;settled=true;cleanup();reject(new Error('E-signature cancelled.'));};
+    show('draw');
+    return promise;
   };
+  window.fmSigned = fmSigned;
 
   const originalOpenCase = window.fmOpenCase;
   window.fmOpenCase = async function (caseId) {
@@ -21738,7 +21814,7 @@ window.mrpspDownloadPaidReceipt=function(requestKey){
 
     // Final PH e-signature appears only after QR verification and bill approval.
     if (c.status === "FINAL PH SIGNATURE PENDING") {
-      const email = (currentUser?.email || "").trim().toLowerCase();
+      const email = (window.auth?.currentUser?.email || "").trim().toLowerCase();
       const isPH = (window.PH_EMAILS || []).some(x => x.toLowerCase() === email);
       if (isPH || window.isAdmin) {
         area.innerHTML = `
@@ -21757,7 +21833,7 @@ window.mrpspDownloadPaidReceipt=function(requestKey){
     if (!txn) return alert("Enter the UTR / UPI reference. Use at least the last five digits.");
     const mode = document.getElementById("fmPaymentMode")?.value || prompt("Payment mode (UPI / NEFT / IMPS / RTGS / Cash / Cheque):") || "UPI";
     try {
-      const signature = fmSigned("HOD payment record");
+      const signature = await fmSigned("HOD payment record");
       await update(fmRef(`fund_workflows/${caseId}`), {
         status: "INVENTORY VERIFICATION PENDING",
         txnRef: txn,
@@ -21796,7 +21872,7 @@ window.mrpspDownloadPaidReceipt=function(requestKey){
         status: "PURCHASE DOCUMENT PENDING",
         qrVerifiedAssets: verified,
         qrVerifiedAt: Date.now(),
-        qrVerifiedBy: currentUser?.email || ""
+        qrVerifiedBy: window.auth?.currentUser?.email || ""
       });
       await window.fmLogAudit(caseId, "QR verification completed", `${verified.length} asset tag(s) verified. Purchase bill upload unlocked.`);
       alert("QR verification successful. Now submit the original purchase bill / invoice.");
@@ -21822,7 +21898,7 @@ window.mrpspDownloadPaidReceipt=function(requestKey){
     if (file && file.type.startsWith("image/") && file.size > 10 * 1024 * 1024) return alert("Image maximum size is 10 MB.");
 
     try {
-      const signature = fmSigned("Student purchase bill submission");
+      const signature = await fmSigned("Student purchase bill submission");
       const save = async (data, type) => {
         await update(fmRef(`fund_workflows/${caseId}`), {
           status: "PENDING BILL VERIFICATION",
@@ -21831,7 +21907,7 @@ window.mrpspDownloadPaidReceipt=function(requestKey){
           invoiceNo,
           actualBillAmount: billAmount,
           billSubmittedAt: Date.now(),
-          billSubmittedBy: currentUser?.email || "",
+          billSubmittedBy: window.auth?.currentUser?.email || "",
           billSubmissionSignature: signature
         });
         await window.fmLogAudit(caseId, "Purchase bill submitted after QR verification", `Invoice ${invoiceNo}; ₹${billAmount}; signed by ${signature.name}`);
@@ -21860,12 +21936,12 @@ window.mrpspDownloadPaidReceipt=function(requestKey){
     }
     try {
       let signature = null;
-      if (approved) signature = fmSigned("PH purchase bill verification");
+      if (approved) signature = await fmSigned("PH purchase bill verification");
       await update(fmRef(`fund_workflows/${caseId}`), approved ? {
         status: "FINAL PH SIGNATURE PENDING",
         billVerified: true,
         billVerifiedAt: Date.now(),
-        billVerifiedBy: currentUser?.email || "",
+        billVerifiedBy: window.auth?.currentUser?.email || "",
         billVerificationSignature: signature
       } : {
         status: "PURCHASE DOCUMENT PENDING",
@@ -21887,7 +21963,7 @@ window.mrpspDownloadPaidReceipt=function(requestKey){
       return alert("Cannot close: QR verification and approved purchase bill are mandatory.");
     }
     try {
-      const signature = fmSigned("Final consolidated PH case closure review");
+      const signature = await fmSigned("Final consolidated PH case closure review");
       await update(fmRef(`fund_workflows/${caseId}`), {
         status: "CASE CLOSED",
         finalPhSignature: signature,
@@ -21911,7 +21987,7 @@ window.mrpspDownloadPaidReceipt=function(requestKey){
       "PENDING BILL VERIFICATION", "FINAL PH SIGNATURE PENDING", "CASE CLOSED"
     ].includes(c.status);
     if (locked) return alert("Deletion is blocked after HOD sanction. The case and all evidence must be preserved.");
-    if (!window.isAdmin && !(window.PH_EMAILS || []).includes((currentUser?.email || "").toLowerCase())) {
+    if (!window.isAdmin && !(window.PH_EMAILS || []).includes((window.auth?.currentUser?.email || "").toLowerCase())) {
       return alert("Only authorised PH/Admin can delete an unsanctioned case.");
     }
     if (!confirm(`Permanently delete unsanctioned case ${caseId}?`)) return;
@@ -21981,9 +22057,9 @@ window.mrpspDownloadPaidReceipt=function(requestKey){
     const file = document.getElementById("fmQuoteFile")?.files?.[0];
     if (!vendorName || !quoteNo || !(quoteAmount > 0) || !file) return alert("Vendor, quotation number, amount and quotation file are required.");
     if (file.size > 10*1024*1024) return alert("Quotation file must be 10 MB or smaller.");
-    const sign = prompt("E-sign the quotation submission by typing your registered full name.");
-    const expected = String(window.currentUser?.name || window.currentUser?.displayName || window.auth?.currentUser?.displayName || window.auth?.currentUser?.email || "").trim();
-    if (!sign || sign.trim().toLowerCase() !== expected.toLowerCase()) return alert("Signature did not match the logged-in account.");
+    let sign;
+    try { sign = await window.fmSigned("E-sign the single-vendor quotation submission"); }
+    catch (err) { return alert(err.message || "E-signature cancelled."); }
     const reader = new FileReader();
     reader.onload = async e => {
       try {
@@ -21998,9 +22074,9 @@ window.mrpspDownloadPaidReceipt=function(requestKey){
           quoteAmount,
           quoteProof:e.target.result,
           quoteType:file.type,
-          quoteSignature:{name:sign.trim(),uid:window.auth?.currentUser?.uid||"",email:window.auth?.currentUser?.email||"",timestamp:Date.now()}
+          quoteSignature:sign
         });
-        await window.fmLogAudit(caseId,"Single-vendor quotation submitted",`${vendorName}; ${quoteNo}; ₹${quoteAmount}; signed by ${sign.trim()}`);
+        await window.fmLogAudit(caseId,"Single-vendor quotation submitted",`${vendorName}; ${quoteNo}; ₹${quoteAmount}; e-signed using ${sign.method}`);
         alert("Quotation submitted to HOD.");
         await window.fmOpenCase(caseId);
       } catch(err) { alert("Quotation submission failed: "+err.message); }
@@ -22018,21 +22094,21 @@ window.mrpspDownloadPaidReceipt=function(requestKey){
     const comment = document.getElementById("fmActionComment")?.value.trim() || "";
     if (newStatus === "PENDING HOD APPROVAL" && c.status === "UNDER PROJECT HEAD REVIEW") {
       if (!(c.items||[]).length || !c.items.every(it=>it.phStatus==="PASSED")) return alert("Every requested item must PASS before the PH can sign.");
-      const sign = prompt("Consolidated PH e-signature. Type your registered full name.");
-      const expected = String(window.currentUser?.name || window.currentUser?.displayName || window.auth?.currentUser?.displayName || window.auth?.currentUser?.email || "").trim();
-      if (!sign || sign.trim().toLowerCase() !== expected.toLowerCase()) return alert("Signature did not match the logged-in account.");
-      await update(refFM(`fund_workflows/${caseId}`),{status:"QUOTATION PENDING",phConsolidatedSignature:{name:sign.trim(),uid:window.auth?.currentUser?.uid||"",email:window.auth?.currentUser?.email||"",timestamp:Date.now()}});
-      await window.fmLogAudit(caseId,"All items passed; consolidated PH signature recorded","Signed by "+sign.trim());
+      let sign;
+      try { sign = await window.fmSigned("Consolidated PH e-signature after all requested items PASS"); }
+      catch (err) { return alert(err.message || "E-signature cancelled."); }
+      await update(refFM(`fund_workflows/${caseId}`),{status:"QUOTATION PENDING",phConsolidatedSignature:sign});
+      await window.fmLogAudit(caseId,"All items passed; consolidated PH signature recorded","E-signed using "+sign.method);
       await window.fmOpenCase(caseId);
       return;
     }
     if (newStatus === "PAYMENT PENDING" && c.status === "PENDING HOD APPROVAL") {
       if (!c.vendorName || !c.quoteProof || !(Number(c.quoteAmount)>0)) return alert("HOD cannot sanction without the single-vendor quotation and amount.");
-      const sign = prompt("HOD sanction e-signature. Type your registered full name.");
-      const expected = String(window.currentUser?.name || window.currentUser?.displayName || window.auth?.currentUser?.displayName || window.auth?.currentUser?.email || "").trim();
-      if (!sign || sign.trim().toLowerCase() !== expected.toLowerCase()) return alert("Signature did not match the logged-in account.");
-      await update(refFM(`fund_workflows/${caseId}`),{status:"PAYMENT PENDING",hodSanctioned:true,hodSanctionedAt:Date.now(),hodSanctionSignature:{name:sign.trim(),uid:window.auth?.currentUser?.uid||"",email:window.auth?.currentUser?.email||"",timestamp:Date.now()}});
-      await window.fmLogAudit(caseId,"HOD sanctioned single-vendor quotation",comment+" · Signed by "+sign.trim());
+      let sign;
+      try { sign = await window.fmSigned("HOD sanction e-signature for the approved quotation"); }
+      catch (err) { return alert(err.message || "E-signature cancelled."); }
+      await update(refFM(`fund_workflows/${caseId}`),{status:"PAYMENT PENDING",hodSanctioned:true,hodSanctionedAt:Date.now(),hodSanctionSignature:sign});
+      await window.fmLogAudit(caseId,"HOD sanctioned single-vendor quotation",comment+" · E-signed using "+sign.method);
       await window.fmOpenCase(caseId);
       return;
     }
@@ -22045,17 +22121,17 @@ window.mrpspDownloadPaidReceipt=function(requestKey){
     const raw = (document.getElementById("fmTxnId")?.value||"").trim();
     const mode = document.getElementById("fmPaymentMode")?.value || prompt("Payment mode (UPI/NEFT/IMPS/RTGS/Cash/Cheque)") || "UPI";
     if (raw.length < 5) return alert("Enter a UTR/reference with at least five characters.");
-    const sign = prompt("HOD payment e-signature. Type your registered full name.");
-    const expected = String(window.currentUser?.name || window.currentUser?.displayName || window.auth?.currentUser?.displayName || window.auth?.currentUser?.email || "").trim();
-    if (!sign || sign.trim().toLowerCase() !== expected.toLowerCase()) return alert("Signature did not match the logged-in account.");
+    let sign;
+    try { sign = await window.fmSigned("HOD payment record e-signature"); }
+    catch (err) { return alert(err.message || "E-signature cancelled."); }
     try {
       await update(refFM(`fund_workflows/${caseId}`),{
         status:"PH RECEIPT CONFIRMATION PENDING",
         txnRef:raw,txnLast5:raw.slice(-5),paymentMode:mode,
-        hodPaymentSignature:{name:sign.trim(),uid:window.auth?.currentUser?.uid||"",email:window.auth?.currentUser?.email||"",timestamp:Date.now()},
+        hodPaymentSignature:sign,
         hodPaymentRecordedAt:Date.now(),hodSanctioned:true
       });
-      await window.fmLogAudit(caseId,"HOD payment recorded; PH receipt confirmation pending",`Mode ${mode}; reference ending ${raw.slice(-5)}; signed by ${sign.trim()}`);
+      await window.fmLogAudit(caseId,"HOD payment recorded; PH receipt confirmation pending",`Mode ${mode}; reference ending ${raw.slice(-5)}; e-signed using ${sign.method}`);
       await window.fmOpenCase(caseId);
     } catch(e) { alert("Payment recording failed: "+e.message); }
   };
@@ -22065,24 +22141,24 @@ window.mrpspDownloadPaidReceipt=function(requestKey){
     const last5 = (document.getElementById("fmReceiptLast5")?.value||"").trim();
     if (!/^\d{5}$/.test(last5)) return alert("Enter exactly five digits.");
     if (last5 !== String(c.txnLast5||"")) return alert("Reference mismatch. Project Funds were not credited.");
-    const sign = prompt("PH receipt confirmation e-signature. Type your registered full name.");
-    const expected = String(window.currentUser?.name || window.currentUser?.displayName || window.auth?.currentUser?.displayName || window.auth?.currentUser?.email || "").trim();
-    if (!sign || sign.trim().toLowerCase() !== expected.toLowerCase()) return alert("Signature did not match the logged-in account.");
+    let sign;
+    try { sign = await window.fmSigned("PH receipt confirmation e-signature after reference match"); }
+    catch (err) { return alert(err.message || "E-signature cancelled."); }
     const amount = Number(c.quoteAmount||c.totalAmount||0);
     if (!(amount>0)) return alert("Invalid amount.");
     try {
       await push(refFM("finance"),{
         type:"CREDIT",amount,desc:`HOD sanctioned funds received · ${caseId} · ${c.vendorName||""}`,
         status:"Approved",mode:`${c.paymentMode||"Payment"} · UTR last 5 ${last5}`,
-        by:sign.trim(),timestamp:Date.now(),caseId,
-        receiptSignature:{name:sign.trim(),uid:window.auth?.currentUser?.uid||"",email:window.auth?.currentUser?.email||"",timestamp:Date.now()}
+        by:sign.name,timestamp:Date.now(),caseId,
+        receiptSignature:sign
       });
       await update(refFM(`fund_workflows/${caseId}`),{
         status:"INVENTORY VERIFICATION PENDING",fundsReceived:true,
         receiptLast5:last5,
-        phReceiptSignature:{name:sign.trim(),uid:window.auth?.currentUser?.uid||"",email:window.auth?.currentUser?.email||"",timestamp:Date.now()}
+        phReceiptSignature:sign
       });
-      await window.fmLogAudit(caseId,"PH matched receipt reference and credited Project Funds",`₹${amount}; last five digits matched; signed by ${sign.trim()}`);
+      await window.fmLogAudit(caseId,"PH matched receipt reference and credited Project Funds",`₹${amount}; last five digits matched; e-signed using ${sign.method}`);
       alert("Receipt matched. Project Funds credited. Student can now complete QR verification.");
       await window.fmOpenCase(caseId);
     } catch(e) { alert("Receipt confirmation failed: "+e.message); }
