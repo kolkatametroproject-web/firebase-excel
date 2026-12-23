@@ -13691,6 +13691,7 @@ window.fmOpenCase = async (caseId) => {
         <b>Purpose:</b> <i>${c.purpose || 'No description'}</i><br>
         <div style="margin-top:10px; font-weight:bold;">Student Payment QR:</div>
         ${qrDisplay}
+        ${c.status !== "CASE CLOSED" ? `<button type="button" class="info" style="margin-top:12px;width:100%;font-weight:900;" onclick="window.fmRecheckWorkflow('${c.caseId}')">RECHECK ALL STEPS &amp; RESUME MISSING STEP</button>` : ""}
     `;
 
     const myEmail = (currentUser?.email || "").trim().toLowerCase();
@@ -13876,7 +13877,6 @@ window.fmOpenCase = async (caseId) => {
             <div style="background:#ecfdf5;padding:16px;border:1px solid #a7f3d0;border-radius:10px;">
                 <h4 style="color:#065f46;">Final Consolidated PH E-Signature</h4>
                 <p>All item reviews, QR verification and purchase bill verification are complete. Sign once to complete the case review.</p>
-                <input id="fmFinalSignName" placeholder="Type your full registered name as e-signature">
                 <button onclick="window.fmFinalSignAndClose('${c.caseId}')" class="success" style="width:100%;margin-top:10px;">FINAL E-SIGN & CLOSE REVIEW</button>
             </div>`;
     }
@@ -22264,6 +22264,36 @@ window.mrpspDownloadPaidReceipt=function(requestKey){
       area.appendChild(box);
     }
   };
+  // Reconcile the saved case flags and reopen the earliest incomplete stage without duplicating completed credits/debits.
+  window.fmRecheckWorkflow=async function(caseId){
+    try{
+      const snap=await window.fmFirebase.get(refFM(`fund_workflows/${caseId}`));
+      if(!snap.exists())return alert("Case not found.");
+      const c=snap.val()||{};
+      if(c.status==="CASE CLOSED")return alert("This case is already closed. Reopening requires an authorised reopen action.");
+      const items=Array.isArray(c.items)?c.items:Object.values(c.items||{});
+      let next=c.status;
+      if(items.length && !items.every(x=>x.phStatus==="PASSED")) next="UNDER PROJECT HEAD REVIEW";
+      else if(!c.quoteProof || !c.vendorName || !(Number(c.quoteAmount)>0)) next="QUOTATION PENDING";
+      else if(!c.hodSanctioned) next="PENDING HOD APPROVAL";
+      else if(!c.hodPaymentRecordedAt || !(Number(c.paidAmount)>0) || !c.txnRef) next="PAYMENT PENDING";
+      else if(!c.fundsReceived || !c.phReceiptSignature) next="PH RECEIPT CONFIRMATION PENDING";
+      else if(!c.billProof) next="PURCHASE DOCUMENT PENDING";
+      else if(!c.billVerified || !c.billVerificationSignature) next="PENDING BILL VERIFICATION";
+      else if(!c.qrDebitRecorded || !(Array.isArray(c.qrVerifiedAssets)?c.qrVerifiedAssets.length:Object.keys(c.qrVerifiedAssets||{}).length)) next="INVENTORY VERIFICATION PENDING";
+      else if(!c.finalPhSignature) next="FINAL PH SIGNATURE PENDING";
+      else next="FINAL PH SIGNATURE PENDING";
+      if(next!==c.status){
+        await updateFM(refFM(`fund_workflows/${caseId}`),{status:next,workflowRecheckedAt:Date.now()});
+        await window.fmLogAudit(caseId,"Workflow rechecked; earliest incomplete step reopened",`Previous status: ${c.status||"Not set"}; next required step: ${next}. Completed financial entries were preserved.`);
+      }else{
+        await window.fmLogAudit(caseId,"Workflow rechecked; no missing earlier stage found",`Current next step: ${next}.`);
+      }
+      alert(`Workflow recheck complete. Next required step: ${next}. Completed payments, credits, QR debits and evidence were preserved.`);
+      await window.fmOpenCase(caseId);
+    }catch(e){alert("Workflow recheck failed: "+(e.message||e));}
+  };
+
   window.fmSetExcessDisposition=async function(caseId,choice){
     const c=window.fmCurrentCase||{};const amount=Number(c.excessAmount||0);if(!(amount>0)||c.excessDisposition!=="PENDING_PH_DECISION")return alert("No pending excess balance decision exists.");
     let txn="";if(choice==="REFUND"){txn=(document.getElementById("fmExcessRefundTxn")?.value||"").trim();if(txn.length<5)return alert("Enter the refund transaction ID / UTR.");}
