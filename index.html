@@ -4709,6 +4709,10 @@ function projectAwareRef(path) {
     }
     return ref(db, path);
 }
+// Public bridge for classic-script workflow extensions below the Firebase module.
+// Keep Firebase SDK functions in module scope and expose only the required callable APIs.
+window.projectAwareRef = projectAwareRef;
+window.fmFirebase = Object.freeze({ get, update, push, ref });
 let currentUser;
 let isAdmin = false;
 let isSwitching = false;
@@ -21697,7 +21701,11 @@ window.mrpspDownloadPaidReceipt=function(requestKey){
 <script>
 /* MRPSP Office Fund Workflow update: QR verification must precede bill submission. */
 (function () {
-  const fmRef = (path) => projectAwareRef(path);
+  const getFM = (...args) => window.fmFirebase.get(...args);
+  const updateFM = (...args) => window.fmFirebase.update(...args);
+  const pushFM = (...args) => window.fmFirebase.push(...args);
+  const projectAwareRefFM = path => window.projectAwareRef(path);
+  const fmRef = path => projectAwareRefFM(path);
   const fmSigned = async (purpose) => {
     const authUser = window.auth?.currentUser;
     if (!authUser) throw new Error("Please sign in before e-signing.");
@@ -21766,7 +21774,7 @@ window.mrpspDownloadPaidReceipt=function(requestKey){
         await new Promise(r=>setTimeout(r,900));
         const detection=await faceapi.detectSingleFace(video,new faceapi.TinyFaceDetectorOptions({inputSize:224,scoreThreshold:0.5})).withFaceLandmarks().withFaceDescriptor();
         if(!detection)throw new Error('No clear face detected. Improve lighting and try again.');
-        const snap=await get(projectAwareRef(`users/${signerUid}/faceData`));
+        const snap=await getFM(projectAwareRefFM(`users/${signerUid}/faceData`));
         const stored=snap.val();if(!stored)throw new Error('No registered face template exists for this account. Use another e-sign method or register a face first.');
         const samples=(Array.isArray(stored)&&Array.isArray(stored[0]))?stored:[stored];
         const matched=samples.some(sample=>Array.isArray(sample)&&sample.length===detection.descriptor.length&&faceapi.euclideanDistance(sample,detection.descriptor)<0.55);
@@ -21778,7 +21786,7 @@ window.mrpspDownloadPaidReceipt=function(requestKey){
       const btn=$('[data-verify-pin]');const pin=$('[data-admin-pin]').value;
       if(!pin)return status('Enter the Admin PIN.');btn.disabled=true;btn.textContent='CHECKING…';
       try{
-        const snap=await get(projectAwareRef('system_settings/master_pin'));
+        const snap=await getFM(projectAwareRefFM('system_settings/master_pin'));
         if(!snap.exists()||snap.val()===null||String(snap.val()).trim()==='')throw new Error('Admin PIN is not configured.');
         if(String(pin)!==String(snap.val()))throw new Error('Incorrect Admin PIN.');
         finish('ADMIN_PIN',{adminPinVerified:true});
@@ -21834,7 +21842,7 @@ window.mrpspDownloadPaidReceipt=function(requestKey){
     const mode = document.getElementById("fmPaymentMode")?.value || prompt("Payment mode (UPI / NEFT / IMPS / RTGS / Cash / Cheque):") || "UPI";
     try {
       const signature = await fmSigned("HOD payment record");
-      await update(fmRef(`fund_workflows/${caseId}`), {
+      await updateFM(fmRef(`fund_workflows/${caseId}`), {
         status: "INVENTORY VERIFICATION PENDING",
         txnRef: txn,
         txnLast5: txn.slice(-5),
@@ -21868,7 +21876,7 @@ window.mrpspDownloadPaidReceipt=function(requestKey){
         quantity: a.qty || 1,
         verifiedAt: Date.now()
       }));
-      await update(fmRef(`fund_workflows/${caseId}`), {
+      await updateFM(fmRef(`fund_workflows/${caseId}`), {
         status: "PURCHASE DOCUMENT PENDING",
         qrVerifiedAssets: verified,
         qrVerifiedAt: Date.now(),
@@ -21900,7 +21908,7 @@ window.mrpspDownloadPaidReceipt=function(requestKey){
     try {
       const signature = await fmSigned("Student purchase bill submission");
       const save = async (data, type) => {
-        await update(fmRef(`fund_workflows/${caseId}`), {
+        await updateFM(fmRef(`fund_workflows/${caseId}`), {
           status: "PENDING BILL VERIFICATION",
           billProof: data,
           billType: type,
@@ -21937,7 +21945,7 @@ window.mrpspDownloadPaidReceipt=function(requestKey){
     try {
       let signature = null;
       if (approved) signature = await fmSigned("PH purchase bill verification");
-      await update(fmRef(`fund_workflows/${caseId}`), approved ? {
+      await updateFM(fmRef(`fund_workflows/${caseId}`), approved ? {
         status: "FINAL PH SIGNATURE PENDING",
         billVerified: true,
         billVerifiedAt: Date.now(),
@@ -21964,7 +21972,7 @@ window.mrpspDownloadPaidReceipt=function(requestKey){
     }
     try {
       const signature = await fmSigned("Final consolidated PH case closure review");
-      await update(fmRef(`fund_workflows/${caseId}`), {
+      await updateFM(fmRef(`fund_workflows/${caseId}`), {
         status: "CASE CLOSED",
         finalPhSignature: signature,
         closedAt: Date.now()
@@ -21979,7 +21987,7 @@ window.mrpspDownloadPaidReceipt=function(requestKey){
 
   // Deletion is available only before HOD sanction. A sanctioned case is immutable.
   window.fmDeleteCase = async function (caseId) {
-    const snap = await get(fmRef(`fund_workflows/${caseId}`));
+    const snap = await getFM(fmRef(`fund_workflows/${caseId}`));
     if (!snap.exists()) return alert("Case not found.");
     const c = snap.val();
     const locked = !!c.hodSanctioned || [
@@ -22005,7 +22013,9 @@ window.mrpspDownloadPaidReceipt=function(requestKey){
 <script>
 /* Additional MRPSP workflow stages: one vendor, HOD sanction, PH receipt confirmation. */
 (function () {
-  const refFM = p => projectAwareRef(p);
+  const updateFM = (...args) => window.fmFirebase.update(...args);
+  const pushFM = (...args) => window.fmFirebase.push(...args);
+  const refFM = p => window.projectAwareRef(p);
   const priorOpen = window.fmOpenCase;
   window.fmOpenCase = async function(caseId) {
     await priorOpen.call(this, caseId);
@@ -22063,7 +22073,7 @@ window.mrpspDownloadPaidReceipt=function(requestKey){
     const reader = new FileReader();
     reader.onload = async e => {
       try {
-        await update(refFM(`fund_workflows/${caseId}`), {
+        await updateFM(refFM(`fund_workflows/${caseId}`), {
           status:"PENDING HOD APPROVAL",
           vendorName,
           vendorContact:document.getElementById("fmVendorContact")?.value.trim()||"",
@@ -22097,7 +22107,7 @@ window.mrpspDownloadPaidReceipt=function(requestKey){
       let sign;
       try { sign = await window.fmSigned("Consolidated PH e-signature after all requested items PASS"); }
       catch (err) { return alert(err.message || "E-signature cancelled."); }
-      await update(refFM(`fund_workflows/${caseId}`),{status:"QUOTATION PENDING",phConsolidatedSignature:sign});
+      await updateFM(refFM(`fund_workflows/${caseId}`),{status:"QUOTATION PENDING",phConsolidatedSignature:sign});
       await window.fmLogAudit(caseId,"All items passed; consolidated PH signature recorded","E-signed using "+sign.method);
       await window.fmOpenCase(caseId);
       return;
@@ -22107,7 +22117,7 @@ window.mrpspDownloadPaidReceipt=function(requestKey){
       let sign;
       try { sign = await window.fmSigned("HOD sanction e-signature for the approved quotation"); }
       catch (err) { return alert(err.message || "E-signature cancelled."); }
-      await update(refFM(`fund_workflows/${caseId}`),{status:"PAYMENT PENDING",hodSanctioned:true,hodSanctionedAt:Date.now(),hodSanctionSignature:sign});
+      await updateFM(refFM(`fund_workflows/${caseId}`),{status:"PAYMENT PENDING",hodSanctioned:true,hodSanctionedAt:Date.now(),hodSanctionSignature:sign});
       await window.fmLogAudit(caseId,"HOD sanctioned single-vendor quotation",comment+" · E-signed using "+sign.method);
       await window.fmOpenCase(caseId);
       return;
@@ -22125,7 +22135,7 @@ window.mrpspDownloadPaidReceipt=function(requestKey){
     try { sign = await window.fmSigned("HOD payment record e-signature"); }
     catch (err) { return alert(err.message || "E-signature cancelled."); }
     try {
-      await update(refFM(`fund_workflows/${caseId}`),{
+      await updateFM(refFM(`fund_workflows/${caseId}`),{
         status:"PH RECEIPT CONFIRMATION PENDING",
         txnRef:raw,txnLast5:raw.slice(-5),paymentMode:mode,
         hodPaymentSignature:sign,
@@ -22147,13 +22157,13 @@ window.mrpspDownloadPaidReceipt=function(requestKey){
     const amount = Number(c.quoteAmount||c.totalAmount||0);
     if (!(amount>0)) return alert("Invalid amount.");
     try {
-      await push(refFM("finance"),{
+      await pushFM(refFM("finance"),{
         type:"CREDIT",amount,desc:`HOD sanctioned funds received · ${caseId} · ${c.vendorName||""}`,
         status:"Approved",mode:`${c.paymentMode||"Payment"} · UTR last 5 ${last5}`,
         by:sign.name,timestamp:Date.now(),caseId,
         receiptSignature:sign
       });
-      await update(refFM(`fund_workflows/${caseId}`),{
+      await updateFM(refFM(`fund_workflows/${caseId}`),{
         status:"INVENTORY VERIFICATION PENDING",fundsReceived:true,
         receiptLast5:last5,
         phReceiptSignature:sign
