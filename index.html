@@ -14014,7 +14014,7 @@ window.fmOpenCase = async (caseId) => {
              onclick="window.fmRestartAfterPayment('${c.caseId}')"
              class="danger"
              style="width:100%;margin-top:12px;padding:14px;font-weight:900;background:#7f1d1d;color:#fff;border:0;border-radius:8px;">
-             ↻ RESTART CASE AFTER PAYMENT · DELETE OLD PROCESS · E-SIGN
+             ↻ REOPEN CASE FOR CORRECTION · PRESERVE ALL HISTORY · E-SIGN
            </button>`
         : "";
     actionArea.innerHTML = coreActions + reportBtnHtml + restartBtnHtml + deleteBtnHtml;
@@ -14326,6 +14326,8 @@ window.generateCaseFilePrint = async (caseId) => {
         <table><thead><tr><th>Product / Description</th><th>Qty</th><th>Unit price</th><th>Total</th><th>Date</th><th>Invoice</th><th>Bill / Payment proof</th><th>Asset Tag / QR</th><th>Status / Ledger</th></tr></thead><tbody>${purchaseRows}</tbody></table>
         <div class="section">QR Reconciliation Summary</div>
         <div class="summary"><div class="metric">Verified QR asset count<b>${assets.length}</b></div><div class="metric">Calculated QR purchase total<b>${money(qrCalculatedTotal)}</b></div><div class="metric">Recorded QR ledger debit<b>${money(c.qrDebitAmount)}</b></div><div class="metric">QR verification reference<b>${val(c.qrDebitFinanceKey)}</b></div></div>
+        <div class="section">Previous Closed Versions / Rework Archive</div>
+        <table><thead><tr><th>Version</th><th>Archived</th><th>Reason</th><th>Previous Status</th><th>Previous Bill</th><th>Previous QR Total</th><th>Previous QR Tags</th><th>Previous Closure</th></tr></thead><tbody>${asArray(c.restartArchives).length?asArray(c.restartArchives).map((x,i)=>`<tr><td>${val(x.version||i+1)}</td><td>${date(x.archivedAt)}</td><td>${val(x.reason)}</td><td>${val(x.status)}</td><td>${x.billProof?"Preserved":"Not uploaded"}</td><td>${money(x.qrDebitAmount)}</td><td>${val(asArray(x.qrVerifiedAssets).map(a=>a.tagId).filter(Boolean).join(", "))}</td><td>${date(x.closedAt)}</td></tr>`).join(""):`<tr><td colspan="8">No previous restart archives</td></tr>`}</tbody></table>
         <div class="section">Additional / Corrective Submissions</div>
         <table><thead><tr><th>Description</th><th>Qty</th><th>Amount</th><th>Justification</th><th>Submitted</th><th>Signature</th></tr></thead><tbody>${asArray(c.reworkSubmissions).length?asArray(c.reworkSubmissions).map(x=>`<tr><td>${val(x.description)}</td><td>${val(x.quantity)}</td><td>${money(x.amount)}</td><td>${val(x.justification)}</td><td>${date(x.submittedAt)}</td><td>${val(x.signature?.name)}</td></tr>`).join(""):`<tr><td colspan="6">No additional submissions</td></tr>`}</tbody></table>
         <div class="section">Project Funds Ledger References</div>
@@ -22365,142 +22367,79 @@ window.mrpspDownloadPaidReceipt=function(requestKey){
 
     win.document.write('
 <script>
-/* MRPSP: reliable full restart control for a closed, payment-confirmed fund case. */
+/* MRPSP: non-destructive post-closure rework. Every prior bill, QR, signature and audit record is archived. */
 (function () {
   const ref = path => window.projectAwareRef(path);
   const get = (...args) => window.fmFirebase.get(...args);
   const update = (...args) => window.fmFirebase.update(...args);
-  const remove = (...args) => window.fmFirebase.remove(...args);
 
   window.fmRestartAfterPayment = async function (caseId) {
     if (!caseId) return alert("Case ID is missing.");
     let snap;
-    try {
-      snap = await get(ref(`fund_workflows/${caseId}`));
-    } catch (e) {
-      return alert("Could not load case: " + (e.message || e));
-    }
+    try { snap = await get(ref(`fund_workflows/${caseId}`)); }
+    catch (e) { return alert("Could not load case: " + (e.message || e)); }
     if (!snap || !snap.exists()) return alert("Case not found.");
-
     const c = snap.val() || {};
     const paid = Number(c.creditedAmount || c.paidAmount || 0);
-    if (!(paid > 0) || !c.txnRef || !c.fundsReceived || !c.financeCreditKey) {
-      return alert("Restart is allowed only after the payment has been confirmed and credited to Project Funds. The existing payment record must remain intact.");
-    }
-    if (c.status !== "CASE CLOSED") {
-      return alert("Only a closed case can be restarted. Current status: " + (c.status || "Unknown"));
-    }
-    const activeUser = (typeof currentUser !== "undefined" ? currentUser : window.currentUser) || {};
-    const activeEmail = String(activeUser.email || "").trim().toLowerCase();
-    const phEmailAllowed = Array.isArray(window.PH_EMAILS) &&
-      window.PH_EMAILS.some(email => String(email).trim().toLowerCase() === activeEmail);
-    const isAuthorisedPH = phEmailAllowed || activeUser.isPH === true ||
-      activeUser.role === "PH" || activeUser.userRole === "PH" ||
-      activeUser.designation === "Project Head";
-    if (!(window.isAdmin || isAuthorisedPH)) {
-      return alert("Only the Project Head or an administrator can restart this case.");
-    }
-
-    const confirmed = confirm(
-      `FULL RESTART: ${caseId}\\n\\n` +
-      `Confirmed payment ₹${paid.toFixed(2)} and UTR ${c.txnRef} will be preserved. ` +
-      `Teacher contribution credits will also be preserved.\\n\\n` +
-      `The previous purchase bill, bill verification, QR scans, QR-linked procurement debit, ` +
-      `downstream signatures, excess-fund decisions, closure state and old workflow audit trail ` +
-      `will be deleted. The case will restart at PURCHASE DOCUMENT PENDING.\\n\\n` +
-      `This action cannot be undone. Continue?`
-    );
-    if (!confirmed) return;
-
-    let sign;
+    if (!(paid > 0) || !c.txnRef || !c.fundsReceived || !c.financeCreditKey)
+      return alert("Rework requires a confirmed payment and its Project Funds credit reference.");
+    if (c.status !== "CASE CLOSED") return alert("Only a closed case can be restarted. Current status: " + (c.status || "Unknown"));
+    const user = (typeof currentUser !== "undefined" ? currentUser : window.currentUser) || {};
+    const email = String(user.email || "").trim().toLowerCase();
+    const phEmail = Array.isArray(window.PH_EMAILS) && window.PH_EMAILS.some(x => String(x).trim().toLowerCase() === email);
+    const isPH = phEmail || user.isPH === true || user.role === "PH" || user.userRole === "PH" || user.designation === "Project Head";
+    if (!(window.isAdmin || isPH)) return alert("Only the Project Head or an administrator can restart this case.");
+    const reason = prompt("Why must this closed case be corrected? This reason will be permanently recorded in the audit trail:");
+    if (!reason || reason.trim().length < 12) return alert("Enter a meaningful correction reason (at least 12 characters).");
+    if (!confirm(`REOPEN CASE ${caseId} FOR CORRECTION?\n\nThe original payment, purchase bill, QR scans, ledger entries, signatures and audit history will be preserved in a dated archive. Nothing will be deleted.\n\nYou must upload the corrected purchase bill and repeat QR verification before closing again. Continue?`)) return;
+    let signature;
+    try { signature = await window.fmSigned("Authorize non-destructive post-closure case rework"); }
+    catch (e) { return alert(e.message || "E-signature cancelled."); }
     try {
-      sign = await window.fmSigned("Authorise full post-payment restart and deletion of the previous purchase/QR/approval workflow");
-    } catch (e) {
-      return alert(e.message || "E-signature cancelled.");
-    }
-
-    try {
-      const uid = window.auth?.currentUser?.uid || window.currentUser?.uid || "";
+      const uid = window.auth?.currentUser?.uid || user.uid || "";
       if (!uid) throw new Error("Could not identify the signed-in user. Please sign in again.");
-
-      // Remove only the previous QR-linked procurement debit. Never remove the confirmed
-      // HOD payment credit (financeCreditKey) or any teacher contribution credit.
-      if (c.qrDebitFinanceKey) {
-        await remove(ref(`finance/${c.qrDebitFinanceKey}`));
-      } else {
-        const financeSnap = await get(ref("finance"));
-        const keysToDelete = [];
-        if (financeSnap && financeSnap.forEach) {
-          financeSnap.forEach(child => {
-            const entry = child.val() || {};
-            if (String(entry.caseId || "") === String(caseId) &&
-                entry.source === "OFFICE_FUND_QR_ASSET_DEBIT") {
-              keysToDelete.push(child.key);
-            }
-          });
-        }
-        for (const key of keysToDelete) await remove(ref(`finance/${key}`));
-      }
-
-      // Delete the old process audit, then create a new audit event after reset.
-      await remove(ref(`fund_workflows/${caseId}/audit`));
-
-      const nextRestartCount = Number(c.restartCount || 0) + 1;
-      sign.uid = uid;
-      sign.signatureData = sign.signatureImage || sign.method || "E-SIGNATURE";
-      sign.signatureData = String(sign.signatureData);
-
-      // Update only post-payment workflow fields. Payment fields and teacherContributions
-      // are intentionally omitted, so their existing values remain unchanged.
+      const now = Date.now();
+      const archives = Array.isArray(c.restartArchives) ? c.restartArchives.slice() :
+        (c.restartArchives && typeof c.restartArchives === "object" ? Object.values(c.restartArchives) : []);
+      archives.push({
+        version: Number(c.restartCount || 0) + 1, archivedAt: now, archivedBy: uid,
+        reason: reason.trim(), status: c.status,
+        billProof: c.billProof || null, billType: c.billType || null, invoiceNo: c.invoiceNo || null,
+        actualBillAmount: c.actualBillAmount ?? null, billSubmittedAt: c.billSubmittedAt || null,
+        billVerified: !!c.billVerified, billVerificationSignature: c.billVerificationSignature || null,
+        qrVerifiedAssets: c.qrVerifiedAssets || [], qrVerifiedAt: c.qrVerifiedAt || null,
+        qrDebitAmount: Number(c.qrDebitAmount || 0), qrDebitFinanceKey: c.qrDebitFinanceKey || null,
+        qrDebitReversed: !!c.qrDebitReversed, qrDebitReversalKey: c.qrDebitReversalKey || null,
+        qrVerificationSignature: c.qrVerificationSignature || null,
+        finalPhSignature: c.finalPhSignature || null, closureSignature: c.closureSignature || null,
+        closedAt: c.closedAt || c.closureTimestamp || null,
+        financeCreditKey: c.financeCreditKey || null, txnRef: c.txnRef || null,
+        audit: c.audit || []
+      });
+      signature.uid = uid;
       await update(ref(`fund_workflows/${caseId}`), {
         status: "PURCHASE DOCUMENT PENDING",
-        billProof: null,
-        billType: null,
-        invoiceNo: null,
-        actualBillAmount: null,
-        billSubmittedAt: null,
-        billSubmittedBy: null,
-        billSubmissionSignature: null,
-        billVerified: false,
-        billVerifiedAt: null,
-        billVerifiedBy: null,
+        restartArchives: archives,
+        restartAt: now, restartBy: uid, restartedAfterPaymentAt: now,
+        restartSignature: signature, restartReason: reason.trim(),
+        restartCount: archives.length,
+        // Reset only the active bill/closure stage. Keep the old QR debit reference so
+        // the next QR reconciliation can post a separately auditable reversal first.
+        billProof: null, billType: null, invoiceNo: null, actualBillAmount: null,
+        billSubmittedAt: null, billSubmittedBy: null, billSubmissionSignature: null,
+        billVerified: false, billVerifiedAt: null, billVerifiedBy: null,
         billVerificationSignature: null,
-        qrVerifiedAssets: null,
-        qrVerifiedAt: null,
-        qrVerifiedBy: null,
-        qrDebitRecorded: false,
-        qrDebitAmount: 0,
-        qrDebitFinanceKey: null,
-        finalPhSignature: null,
-        closedAt: null,
-        closureAuthorisedBy: null,
-        closureAuthorisedUid: null,
-        closureApprovalStatus: null,
-        closureTimestamp: null,
-        excessAmount: 0,
-        excessDisposition: null,
-        excessRefundTxn: null,
-        excessDecisionSignature: null,
-        excessDecisionAt: null,
-        restartArchives: null,
-        restartAt: Date.now(),
-        restartBy: uid,
-        restartedAfterPaymentAt: Date.now(),
-        restartSignature: sign,
-        restartCount: nextRestartCount
+        finalPhSignature: null, closedAt: null, closureTimestamp: null,
+        closureAuthorisedBy: null, closureAuthorisedUid: null,
+        closureAuthorityRole: null, closureApprovalStatus: null, closureSignature: null,
+        reworkRequested: true, reworkRequestedAt: now, reworkRequestedBy: uid,
+        reworkReason: reason.trim(), reworkAuthorizationSignature: signature
       });
-
-      await window.fmLogAudit(
-        caseId,
-        "FULL POST-PAYMENT RESTART AUTHORISED",
-        `Previous post-payment process records were deleted. Restart ${nextRestartCount} begins at Purchase Document Pending. Confirmed payment ₹${paid.toFixed(2)} / UTR ${c.txnRef} and teacher contribution credits were retained. Signed by ${sign.name || "Authorised signatory"} (${sign.method || "e-signature"}).`
-      );
-
-      alert("Case restarted successfully. The old purchase/QR/approval process has been cleared. The confirmed payment and teacher contribution credits remain. Start again by uploading a fresh purchase bill.");
+      await window.fmLogAudit(caseId, "CASE REOPENED FOR NON-DESTRUCTIVE REWORK",
+        `Restart ${archives.length}. Previous purchase/QR/ledger/signature records archived and retained; no finance or audit entries deleted. Reason: ${reason.trim()}. Authorized by ${signature.name || uid}.`);
+      alert("Case reopened safely. Previous records and ledger entries are preserved. Upload the corrected purchase bill; after approval, repeat Asset Tracking QR verification and final signature.");
       await window.fmOpenCase(caseId);
-    } catch (e) {
-      alert("Case restart failed: " + (e.message || e));
-    }
+    } catch (e) { alert("Case restart failed: " + (e.message || e)); }
   };
 })();
 </script>
@@ -22614,9 +22553,11 @@ window.mrpspDownloadPaidReceipt=function(requestKey){
         closureLedgerReferences:[c.financeCreditKey,c.qrDebitFinanceKey].filter(Boolean)
       };
       await upd(ref(`fund_workflows/${caseId}`),closure);
-      await log(caseId,"Case closed after mandatory financial, bill and QR reconciliation",`Payment credit ₹${Number(c.creditedAmount||c.paidAmount).toFixed(2)}; QR-linked expenditure ₹${Number(c.qrDebitAmount).toFixed(2)}; ${assets.length} QR assets; final signature ${sig.name||"authorized signatory"}.`);
-      alert("Case closure recorded with payment, purchase, QR reconciliation and final signature.");
+      await upd(ref(`fund_workflows/${caseId}`),{latestReportVersion:Number(c.latestReportVersion||0)+1,latestReportUpdatedAt:Date.now(),latestReportUpdatedBy:sig.name||who.displayName||who.email||"Authorized signatory"});
+      await log(caseId,"Case closed after mandatory financial, bill and QR reconciliation",`Payment credit ₹${Number(c.creditedAmount||c.paidAmount).toFixed(2)}; QR-linked expenditure ₹${Number(c.qrDebitAmount).toFixed(2)}; ${assets.length} QR assets; final signature ${sig.name||"authorized signatory"}. Latest consolidated report version ${Number(c.latestReportVersion||0)+1} refreshed.`);
+      alert("Case closed. The consolidated report has been refreshed with the latest saved case, bill, QR, ledger and signature data. The report preview will open; no file is downloaded automatically.");
       await window.fmOpenCase(caseId);
+      if(typeof window.generateCaseFilePrint==="function") await window.generateCaseFilePrint(caseId);
     }catch(e){alert("Closure blocked: "+(e.message||e));}
   };
 
@@ -22654,14 +22595,15 @@ window.mrpspDownloadPaidReceipt=function(requestKey){
       panel.innerHTML=`<h4 style="margin:0 0 8px">Correction submission · supporting bill and justification</h4>
         <label style="display:block;font-weight:700;margin:7px 0">Additional / corrected purchase description</label><input id="fmReworkDescription" style="width:100%;padding:9px" placeholder="Product / correction description">
         <label style="display:block;font-weight:700;margin:7px 0">Quantity</label><input id="fmReworkQty" type="number" min="1" step="1" value="1" style="width:100%;padding:9px">
-        <label style="display:block;font-weight:700;margin:7px 0">Additional amount (₹)</label><input id="fmReworkAmount" type="number" min="0.01" step="0.01" style="width:100%;padding:9px" placeholder="Amount supported by bill">
+        <label style="display:block;font-weight:700;margin:7px 0">Invoice / bill number</label><input id="fmReworkInvoiceNo" style="width:100%;padding:9px" placeholder="Enter invoice number">
+        <label style="display:block;font-weight:700;margin:7px 0">Actual bill amount (₹)</label><input id="fmReworkAmount" type="number" min="0.01" step="0.01" style="width:100%;padding:9px" placeholder="Amount supported by bill">
         <label style="display:block;font-weight:700;margin:7px 0">Extra explanation / justification</label><textarea id="fmReworkJustification" rows="3" style="width:100%;padding:9px" placeholder="Explain why this additional/corrected purchase is required"></textarea>
         <label style="display:block;font-weight:700;margin:7px 0">Upload corrected / additional bill</label><input id="fmReworkBill" type="file" accept=".pdf,.jpg,.jpeg,.png,.webp">
         <button type="button" class="success" id="fmReworkSubmit" style="width:100%;margin-top:10px">SUBMIT SIGNED CORRECTION</button>`;
       area.appendChild(panel);
       panel.querySelector("#fmReworkSubmit").onclick=async()=>{
-        const description=panel.querySelector("#fmReworkDescription").value.trim(),qty=Number(panel.querySelector("#fmReworkQty").value),amount=Number(panel.querySelector("#fmReworkAmount").value),justification=panel.querySelector("#fmReworkJustification").value.trim(),file=panel.querySelector("#fmReworkBill").files[0];
-        if(!description||!(qty>0)||!(amount>0)||justification.length<10||!file)return alert("Description, valid quantity, amount, justification and bill file are all mandatory.");
+        const description=panel.querySelector("#fmReworkDescription").value.trim(),qty=Number(panel.querySelector("#fmReworkQty").value),invoiceNo=panel.querySelector("#fmReworkInvoiceNo").value.trim(),amount=Number(panel.querySelector("#fmReworkAmount").value),justification=panel.querySelector("#fmReworkJustification").value.trim(),file=panel.querySelector("#fmReworkBill").files[0];
+        if(!description||!(qty>0)||!invoiceNo||!(amount>0)||justification.length<10||!file)return alert("Description, valid quantity, invoice number, amount, justification and bill file are all mandatory.");
         if(file.size>10*1024*1024)return alert("Bill file must be 10 MB or smaller.");
         try{
           const sig=await signed("Applicant submission of corrected purchase evidence and additional justification");
@@ -22670,7 +22612,7 @@ window.mrpspDownloadPaidReceipt=function(requestKey){
             try{
               const extra={description,quantity:qty,amount:Number(amount.toFixed(2)),justification,billProof:ev.target.result,billType:file.type,submittedAt:Date.now(),signature:sig,submittedBy:window.auth?.currentUser?.uid||""};
               const extras=arr(c.reworkSubmissions);extras.push(extra);
-              await upd(ref(`fund_workflows/${caseId}`),{reworkSubmissions:extras,reworkEvidence:ev.target.result,reworkBillType:file.type,reworkDescription:description,reworkQuantity:qty,reworkAmount:extra.amount,reworkJustification:justification,reworkSubmittedAt:Date.now(),reworkSubmissionSignature:sig,status:"PENDING BILL VERIFICATION",billVerified:false});
+              await upd(ref(`fund_workflows/${caseId}`),{reworkSubmissions:extras,reworkEvidence:ev.target.result,reworkBillType:file.type,reworkDescription:description,reworkQuantity:qty,reworkAmount:extra.amount,reworkJustification:justification,reworkSubmittedAt:Date.now(),reworkSubmissionSignature:sig,billProof:ev.target.result,billType:file.type,invoiceNo,actualBillAmount:extra.amount,billSubmittedAt:Date.now(),billSubmittedBy:window.auth?.currentUser?.email||"",billSubmissionSignature:sig,status:"PENDING BILL VERIFICATION",billVerified:false});
               await log(caseId,"Corrected / additional purchase evidence submitted",`${description}; qty ${qty}; amount ₹${extra.amount.toFixed(2)}; justification: ${justification}; signed by ${sig.name}.`);
               alert("Correction and bill submitted for officer verification. No file was auto-downloaded.");
               await window.fmOpenCase(caseId);
