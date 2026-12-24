@@ -22829,12 +22829,20 @@ window.mrpspDownloadPaidReceipt=function(requestKey){
   let fmActiveCaseKey = null;
   let fmActiveCaseData = null;
 
+  // Live Stage 4/5 working state
+  let fmScannedAssets = [];   // [{ key, barcode, name, qty, unitPrice, total, checked }]
+  let fmExtraExpenses = [];   // [{ desc, amount, billName, billData }]
+  let fmHasExtraExpenses = false;
+  let fmRemDisposition = "RETAIN"; // "RETAIN" | "RETURN_HOD"
+  let fmQrScannerInst = null;
+  let fmSigHasStroke = false;
+
   const STAGES = [
     { key: "QUOTATION_PENDING", label: "1. Quotation", icon: "fa-file-invoice" },
-    { key: "PAYMENT_PENDING",   label: "2. Disbursement", icon: "fa-money-bill-transfer" },
+    { key: "PAYMENT_PENDING",   label: "2. HOD Payment", icon: "fa-money-bill-transfer" },
     { key: "BILL_PENDING",      label: "3. Purchase Bill", icon: "fa-receipt" },
-    { key: "QR_PENDING",        label: "4. QR & Ledger", icon: "fa-qrcode" },
-    { key: "READY_TO_CLOSE",    label: "5. Audit Sign-off", icon: "fa-signature" },
+    { key: "QR_PENDING",        label: "4. QR, Expenses & Recon", icon: "fa-qrcode" },
+    { key: "READY_TO_CLOSE",    label: "5. Closing Sign-off", icon: "fa-signature" },
     { key: "CASE_CLOSED",       label: "6. Closed", icon: "fa-lock" }
   ];
 
@@ -22846,31 +22854,39 @@ window.mrpspDownloadPaidReceipt=function(requestKey){
   function computeCaseFinancials(c) {
     const items = toArr(c.items);
     const teachers = toArr(c.teacherContributions);
+    const qrAssets = toArr(c.qrReconciliation?.assets);
+    const expenses = toArr(c.additionalExpenses);
     const originalBudget = Number(c.budget?.originalApproved || items.reduce((s, it) => s + Number(it.total || 0), 0));
     const teacherTotal = teachers.reduce((s, t) => s + Number(t.amount || 0), 0);
     const disbursed = Number(c.disbursement?.amount || 0);
     const totalReceived = disbursed + teacherTotal;
-    const verifiedSpend = items.reduce((s, it) => s + (it.billVerified ? Number(it.actualTotal || it.total || 0) : 0), 0);
-    const remaining = Math.max(0, (originalBudget + teacherTotal) - verifiedSpend);
-    return { originalBudget, teacherTotal, disbursed, totalReceived, verifiedSpend, remaining, items, teachers };
+    const qrVerifiedTotal = Number(c.qrReconciliation?.verifiedTotal || qrAssets.filter(a => a.checked).reduce((s, a) => s + Number(a.total || 0), 0));
+    const extraExpenseTotal = expenses.reduce((s, e) => s + Number(e.amount || 0), 0);
+    const verifiedSpend = qrVerifiedTotal + extraExpenseTotal;
+    const remaining = totalReceived - verifiedSpend;
+    return { originalBudget, teacherTotal, disbursed, totalReceived, qrVerifiedTotal, extraExpenseTotal, verifiedSpend, remaining, items, teachers, qrAssets, expenses };
   }
 
   function evaluateClosureGates(c) {
     const f = computeCaseFinancials(c);
-    const allItemsHaveInvoice = f.items.length > 0 && f.items.every(it => it.invoiceNo && it.purchaseDate && it.billVerified);
-    const allItemsHaveQr = f.items.length > 0 && f.items.every(it => it.assetTag && it.qrVerified);
+    const hasVendor = !!(c.vendor?.name && c.quotation?.amount);
     const hasDisbursement = Number(c.disbursement?.amount || 0) > 0 && !!c.disbursement?.refNo;
-    const hasActiveDebit = toArr(c.ledgerRefs).some(l => l.type === "DEBIT" && !l.reversed);
+    const hasBill = f.items.length > 0 && f.items.every(it => it.invoiceNo && it.purchaseDate && it.billVerified);
+    const hasQrRecon = Number(c.qrReconciliation?.verifiedCount || 0) > 0 && f.remaining >= -0.01;
+    const hasRemainingDecision = f.remaining <= 0.01 || !!(c.remainingFunds?.decision);
+    const hasAssetDebit = toArr(c.ledgerRefs).some(l => l.type === "DEBIT" && l.category === "QR_ASSETS" && !l.reversed);
     return [
-      { label: "Vendor & Quotation Recorded", ok: !!(c.vendor?.name && c.quotation?.amount) },
-      { label: "Funds Disbursed with Ref/UTR", ok: hasDisbursement },
-      { label: "All Items Have Invoice No., Date & Verified Bill", ok: allItemsHaveInvoice },
-      { label: "All Items QR-Tagged & Reconciled", ok: allItemsHaveQr },
-      { label: "Active Case-Linked Expenditure Debit Posted", ok: hasActiveDebit }
+      { label: "Vendor & Quotation Recorded", ok: hasVendor },
+      { label: "HOD Payment & Reference Recorded", ok: hasDisbursement },
+      { label: "Purchase Bill Approved with Invoice & Date", ok: hasBill },
+      { label: "QR Assets Fetched, Ticked & Reconciled (No Overspend)", ok: hasQrRecon },
+      { label: "Remaining Money Decision Recorded (if > ₹0)", ok: hasRemainingDecision },
+      { label: "Separate Ledger Debits Posted (No Double Credit)", ok: hasAssetDebit }
     ];
   }
 
   window.fmShowView = function (view) {
+    fmStopInlineQrScanner();
     ["dashboard", "new", "case"].forEach(v => {
       document.getElementById(`fm-view-${v}`)?.classList.toggle("hidden", v !== view);
     });
@@ -22891,11 +22907,10 @@ window.mrpspDownloadPaidReceipt=function(requestKey){
       <div class="fm-kpi-card"><div class="fm-kpi-label">Total Cases</div><div class="fm-kpi-val">${fmAllCases.length}</div></div>
       <div class="fm-kpi-card amber"><div class="fm-kpi-label">Active / In-Progress</div><div class="fm-kpi-val">${fmAllCases.length - closedCount}</div></div>
       <div class="fm-kpi-card blue"><div class="fm-kpi-label">Total Budgeted</div><div class="fm-kpi-val">${money(totalVal)}</div></div>
-      <div class="fm-kpi-card green"><div class="fm-kpi-label">Disbursed + Teacher Funds</div><div class="fm-kpi-val">${money(disbursedVal)}</div></div>
+      <div class="fm-kpi-card green"><div class="fm-kpi-label">HOD + Teacher Funds</div><div class="fm-kpi-val">${money(disbursedVal)}</div></div>
     `;
     window.fmFilterCases();
   };
-  // Compatibility alias for existing switchTab('fundWorkflow') calls
   window.loadFundWorkflow = window.fmLoadDashboard;
 
   window.fmFilterCases = function () {
@@ -22987,7 +23002,9 @@ window.mrpspDownloadPaidReceipt=function(requestKey){
       items: fmCart,
       teacherContributions: [],
       vendor: null, quotation: null, disbursement: null,
-      qrReconciliation: { verifiedCount: 0, verifiedTotal: 0, tags: [], refId: "" },
+      qrReconciliation: { verifiedCount: 0, verifiedTotal: 0, assets: [], tags: [], refId: "" },
+      additionalExpenses: [],
+      remainingFunds: null,
       ledgerRefs: [], reworkArchive: [], closure: null,
       timeline: [{ timestamp: now, action: "Request Submitted", by: window.currentUser?.name || "Member", comment: `Total ${money(total)} requested.` }]
     };
@@ -22999,10 +23016,18 @@ window.mrpspDownloadPaidReceipt=function(requestKey){
 
   /* --- CASE VIEW & RENDERING --- */
   window.fmOpenCase = async function (key) {
+    fmStopInlineQrScanner();
     fmActiveCaseKey = key;
     const snap = await window.fmFirebase.get(window.projectAwareRef(`office_fund_cases/${key}`));
     if (!snap.exists()) return alert("Case not found.");
     fmActiveCaseData = snap.val();
+
+    // Hydrate Stage 4 working buffers from saved case data
+    fmScannedAssets = toArr(fmActiveCaseData.qrReconciliation?.assets).map(a => ({ ...a }));
+    fmExtraExpenses = toArr(fmActiveCaseData.additionalExpenses).map(e => ({ ...e }));
+    fmHasExtraExpenses = fmExtraExpenses.length > 0;
+    fmRemDisposition = fmActiveCaseData.remainingFunds?.decision || "RETAIN";
+
     fmShowView("case");
     fmRenderCase();
   };
@@ -23029,72 +23054,62 @@ window.mrpspDownloadPaidReceipt=function(requestKey){
       vBadge.classList.add("hidden");
     }
 
-    // Show Reopen button only when closed or ready to close (and user is admin/authorized)
     const canReopen = (c.status === "CASE_CLOSED" || c.status === "READY_TO_CLOSE") && window.isAdmin;
     document.getElementById("fmBtnReopenCase").classList.toggle("hidden", !canReopen);
 
-    // Rework Notice Banner
     const notice = document.getElementById("fmReworkNoticeBanner");
     if (archives.length > 0 && c.status !== "CASE_CLOSED") {
       const latest = archives[archives.length - 1];
-      notice.innerHTML = `<i class="fas fa-triangle-exclamation"></i> <b>Active Rework (Restart ${archives.length}):</b> Reopened by ${esc(latest.reopenedBy)} on ${fmtDT(latest.archivedAt)}. Reason: <i>"${esc(latest.reason)}"</i>. Previous bills, QR tags, and ledger records are safely preserved below.`;
+      notice.innerHTML = `<i class="fas fa-triangle-exclamation"></i> <b>Active Rework (Restart ${archives.length}):</b> Reopened by ${esc(latest.reopenedBy)} on ${fmtDT(latest.archivedAt)}. Reason: <i>"${esc(latest.reason)}"</i>.`;
       notice.classList.remove("hidden");
     } else {
       notice.classList.add("hidden");
     }
 
-    // Stepper
     const activeIdx = STAGES.findIndex(s => s.key === c.status);
     document.getElementById("fmCaseStepper").innerHTML = STAGES.map((s, idx) => `
       <div class="fm-step ${idx < activeIdx || c.status === 'CASE_CLOSED' ? 'done' : (idx === activeIdx ? 'active' : '')}">
         <i class="fas ${s.icon}"></i>${s.label}
       </div>`).join("");
 
-    // Finance Strip
     document.getElementById("fmCaseFinanceStrip").innerHTML = `
-      <div class="fm-kpi-card"><div class="fm-kpi-label">Approved Budget</div><div class="fm-kpi-val">${money(f.originalBudget)}</div></div>
-      <div class="fm-kpi-card blue"><div class="fm-kpi-label">Office Disbursed</div><div class="fm-kpi-val">${money(f.disbursed)}</div></div>
-      <div class="fm-kpi-card green"><div class="fm-kpi-label">Teacher Contributions</div><div class="fm-kpi-val">${money(f.teacherTotal)}</div></div>
-      <div class="fm-kpi-card amber"><div class="fm-kpi-label">Verified Spend</div><div class="fm-kpi-val">${money(f.verifiedSpend)}</div></div>
+      <div class="fm-kpi-card"><div class="fm-kpi-label">HOD Payment</div><div class="fm-kpi-val">${money(f.disbursed)}</div></div>
+      <div class="fm-kpi-card blue"><div class="fm-kpi-label">Teacher Contrib.</div><div class="fm-kpi-val">${money(f.teacherTotal)}</div></div>
+      <div class="fm-kpi-card amber"><div class="fm-kpi-label">QR Assets + Exp.</div><div class="fm-kpi-val">${money(f.verifiedSpend)}</div></div>
+      <div class="fm-kpi-card green"><div class="fm-kpi-label">Remaining</div><div class="fm-kpi-val" style="color:${f.remaining < 0 ? '#dc2626' : '#059669'}">${money(f.remaining)}</div></div>
     `;
 
-    // Metadata
     document.getElementById("fmCaseMetadata").innerHTML = `
       <b>Applicant:</b> ${esc(c.applicantName)}<br>
       <b>UID:</b> <code>${esc(c.applicantUid)}</code><br>
-      <b>Team:</b> ${esc(c.team)}<br>
       <b>Vendor:</b> ${esc(c.vendor?.name || "Pending")}<br>
-      <b>Disbursement Ref:</b> ${esc(c.disbursement?.refNo || "Pending")}<br>
+      <b>HOD Payment Ref:</b> ${esc(c.disbursement?.refNo || "Pending")}<br>
       <b>Disbursed At:</b> ${fmtDT(c.disbursement?.timestamp)}<br>
+      <b>Remaining Decision:</b> ${esc(c.remainingFunds?.decision || (f.remaining <= 0 ? "Nil Balance" : "Pending"))}<br>
       <b>Closed By:</b> ${esc(c.closure?.by || "Not closed")}<br>
       <b>Closed At:</b> ${fmtDT(c.closure?.timestamp)}
     `;
 
-    // Closure Gates
     document.getElementById("fmClosureGateList").innerHTML = gates.map(g => `
       <li class="${g.ok ? 'ok' : 'fail'}"><i class="fas ${g.ok ? 'fa-check-circle' : 'fa-times-circle'}"></i> ${esc(g.label)}</li>`).join("");
 
-    // Teacher Contributions
     document.getElementById("fmCaseTeacherList").innerHTML = f.teachers.length ? `
       <table><thead><tr><th>Teacher</th><th>UID</th><th>Amount</th><th>Date / Mode</th><th>Reference</th></tr></thead>
       <tbody>${f.teachers.map(t => `<tr><td><b>${esc(t.name)}</b></td><td>${esc(t.uid)}</td><td><b>${money(t.amount)}</b></td><td>${esc(t.date)} (${esc(t.mode)})</td><td><code>${esc(t.refNo)}</code></td></tr>`).join("")}</tbody></table>
     ` : `<p style="color:#64748b; font-size:12px; margin:0;">No teacher contributions recorded for this case.</p>`;
 
-    // Item-wise Purchase Register
     document.getElementById("fmCaseItemsContainer").innerHTML = `
       <table>
-        <thead><tr><th>Item</th><th>Qty</th><th>Total</th><th>Invoice & Date</th><th>Asset QR Tag</th><th>Status</th></tr></thead>
+        <thead><tr><th>Item</th><th>Qty</th><th>Est. Total</th><th>Invoice & Date</th><th>Status</th></tr></thead>
         <tbody>${f.items.map(it => `<tr>
           <td><b>${esc(it.description)}</b></td>
           <td>${it.qty}</td>
-          <td><b>${money(it.actualTotal || it.total)}</b></td>
+          <td><b>${money(it.total)}</b></td>
           <td>${it.invoiceNo ? `<b>${esc(it.invoiceNo)}</b><br><small>${esc(it.purchaseDate)}</small>` : '<span style="color:#b91c1c;">Pending</span>'}</td>
-          <td>${it.assetTag ? `<code>${esc(it.assetTag)}</code>` : '<span style="color:#b91c1c;">Pending</span>'}</td>
-          <td><span class="fm-badge ${it.qrVerified ? 'closed' : 'warn'}">${esc(it.ledgerStatus || 'Pending')}</span></td>
+          <td><span class="fm-badge ${it.billVerified ? 'closed' : 'warn'}">${esc(it.ledgerStatus || 'Pending')}</span></td>
         </tr>`).join("")}</tbody>
       </table>`;
 
-    // Rework Archive Table
     document.getElementById("fmCaseReworkArchive").innerHTML = archives.length ? `
       <table>
         <thead><tr><th>Ver</th><th>Archived At</th><th>Reason</th><th>Prev Invoice(s)</th><th>Prev QR Total & Tags</th><th>Prev Closure</th></tr></thead>
@@ -23109,7 +23124,6 @@ window.mrpspDownloadPaidReceipt=function(requestKey){
       </table>
     ` : `<p style="color:#64748b; font-size:12px; padding:12px; margin:0;">No rework or archived versions for this case.</p>`;
 
-    // Audit Timeline
     const tl = toArr(c.timeline);
     document.getElementById("fmCaseTimeline").innerHTML = tl.slice().reverse().map(t => `
       <div class="fm-timeline-item">
@@ -23118,53 +23132,397 @@ window.mrpspDownloadPaidReceipt=function(requestKey){
         ${t.comment ? `<div style="font-size:12px; margin-top:3px;">${esc(t.comment)}</div>` : ""}
       </div>`).join("");
 
-    // Stage Action Panel
+    // Render Stage-Specific Action Panel
     const act = document.getElementById("fmCaseActionArea");
     if (c.status === "QUOTATION_PENDING") {
       act.innerHTML = `
-        <div class="fm-section-title"><span>Stage 1: Submit Vendor & Approved Quotation</span></div>
+        <div class="fm-section-title"><span>Stage 1: Vendor & Approved Quotation</span></div>
         <div style="display:grid; grid-template-columns:1fr 1fr; gap:10px;">
           <input id="fmVenName" placeholder="Vendor Name (e.g. STARCOM INFOTECH)">
           <input id="fmVenContact" placeholder="Contact Person & Phone">
           <input id="fmQuotNo" placeholder="Quotation No. (e.g. QTN-2026-01)">
           <input id="fmQuotAmt" type="number" value="${f.originalBudget}" placeholder="Quoted Amount (₹)">
         </div>
-        <button onclick="fmSaveQuotation()" class="success" style="width:100%;">Save Quotation & Move to Disbursement</button>`;
+        <button onclick="fmSaveQuotation()" class="success" style="width:100%;">Save Quotation & Move to HOD Payment</button>`;
     } else if (c.status === "PAYMENT_PENDING") {
       act.innerHTML = `
-        <div class="fm-section-title"><span>Stage 2: Record Fund Disbursement & Auto-Post Ledger</span></div>
+        <div class="fm-section-title"><span>Stage 2: Record HOD Payment & Auto-Post Single Credit</span></div>
         <div style="display:grid; grid-template-columns:1fr 1fr; gap:10px;">
-          <input id="fmDisbAmt" type="number" value="${c.quotation?.amount || f.originalBudget}" placeholder="Disbursed Amount (₹)">
-          <input id="fmDisbRef" placeholder="Bank UTR / Txn Reference ID">
+          <input id="fmDisbAmt" type="number" value="${c.quotation?.amount || f.originalBudget}" placeholder="Actual HOD Payment (₹)">
+          <input id="fmDisbRef" placeholder="HOD Transaction / UTR Reference">
         </div>
-        <button onclick="fmSaveDisbursement()" class="success" style="width:100%;">Confirm Disbursement & Post Credit</button>`;
+        <button onclick="fmSaveDisbursement()" class="success" style="width:100%;">Confirm HOD Payment (Credited Once)</button>`;
     } else if (c.status === "BILL_PENDING") {
       act.innerHTML = `
-        <div class="fm-section-title"><span>Stage 3: Record Purchase Invoice & Verify Bills</span></div>
+        <div class="fm-section-title"><span>Stage 3: Approve Purchase Bill</span></div>
         <div style="display:grid; grid-template-columns:1fr 1fr; gap:10px;">
           <input id="fmInvNo" placeholder="Vendor Invoice Number (Required)">
           <input id="fmInvDate" type="date" value="${new Date().toISOString().slice(0,10)}">
         </div>
-        <button onclick="fmSavePurchaseBill()" class="success" style="width:100%;">Verify Invoice & Move to QR Tagging</button>`;
+        <button onclick="fmSavePurchaseBill()" class="success" style="width:100%;">Approve Bill & Start QR Reconciliation</button>`;
     } else if (c.status === "QR_PENDING") {
-      act.innerHTML = `
-        <div class="fm-section-title"><span>Stage 4: Batch QR Asset Reconciliation & Ledger Debit</span></div>
-        <input id="fmQrTagsInput" placeholder="Comma-separated Asset Tags (e.g. MRPSP-01, MRPSP-02, MRPSP-03)">
-        <button onclick="fmSaveQrReconciliation()" class="success" style="width:100%;">Verify QR Tags & Post Expenditure Debit</button>`;
+      fmRenderStage4Reconciliation(act);
     } else if (c.status === "READY_TO_CLOSE") {
-      act.innerHTML = `
-        <div class="fm-section-title"><span>Stage 5: Final Audit Sign-off & Case Closure</span></div>
-        <p style="font-size:12px; color:#475569; margin-top:0;">All 5 closure gates must be green before sealing this case.</p>
-        <button onclick="fmCloseCase()" class="success" style="width:100%;" ${allGatesPassed ? "" : "disabled"}>
-          <i class="fas fa-lock"></i> Authorize & Mark CASE CLOSED
-        </button>`;
+      fmRenderStage5Signature(act, allGatesPassed);
     } else {
       act.innerHTML = `
         <div style="color:#166534; font-weight:800;"><i class="fas fa-check-double"></i> CASE CLOSED & LOCKED</div>
-        <p style="font-size:12px; color:#475569; margin:6px 0 0;">Authorized by <b>${esc(c.closure?.by)}</b> on ${fmtDT(c.closure?.timestamp)}. Need to fix a wrong bill or QR tag? Use <b>Reopen for Rework</b> above.</p>`;
+        <p style="font-size:12px; color:#475569; margin:6px 0 0;">Authorized by <b>${esc(c.closure?.by)}</b> on ${fmtDT(c.closure?.timestamp)}.</p>
+        ${c.closure?.signatureData ? `<img src="${c.closure.signatureData}" style="max-height:70px; border:1px solid #cbd5e1; background:#fff; padding:4px; margin-top:8px; border-radius:6px;">` : ""}`;
     }
   }
 
+  /* ==========================================================================
+     STAGE 4: QR AUTO-FETCH + PRICE MATCHING + ADDITIONAL EXPENSES + HOD RECON
+     ========================================================================== */
+  function fmRenderStage4Reconciliation(container) {
+    container.innerHTML = `
+      <div class="fm-section-title"><span>Stage 4: QR Asset Verification, Additional Expenses & HOD Reconciliation</span></div>
+
+      <!-- STEP 1 & 2: SCAN OR ENTER ASSET QR -->
+      <div style="background:#fff; border:1px solid #cbd5e1; border-radius:10px; padding:14px; margin-bottom:14px;">
+        <b style="font-size:12px; color:var(--metro-blue);">1. Scan Asset Tracking QR Codes (Auto-Fetches Name, Qty & Purchase Price)</b>
+        <div style="display:flex; gap:8px; margin-top:8px; flex-wrap:wrap;">
+          <input id="fmManualQrTag" placeholder="Scan or type Asset Tag ID (e.g. MRPSP-TAG-01)" style="flex:2; min-width:200px; margin:0;">
+          <button onclick="fmLookupAndAddAsset(document.getElementById('fmManualQrTag').value)" class="info">Fetch Asset</button>
+          <button onclick="fmStartInlineQrScanner()" class="warning"><i class="fas fa-qrcode"></i> Scan QR Camera</button>
+        </div>
+        <div id="fmInlineQrReader" class="hidden" style="margin-top:10px; max-width:340px; border-radius:8px; overflow:hidden;"></div>
+        <div id="fmQrLookupStatus" style="font-size:11px; margin-top:6px; font-weight:700;"></div>
+      </div>
+
+      <!-- STEP 3 & 4: PRICE-MATCHING TABLE WITH TICK BOXES -->
+      <div style="background:#fff; border:1px solid #cbd5e1; border-radius:10px; padding:14px; margin-bottom:14px;">
+        <b style="font-size:12px; color:var(--metro-blue);">2. Price-Matching Table (Only Ticked Assets Count Toward Total)</b>
+        <div id="fmPriceMatchTableWrap" class="table-wrapper" style="margin-top:8px;"></div>
+      </div>
+
+      <!-- STEP 5 & 6: ADDITIONAL EXPENSES -->
+      <div style="background:#fff; border:1px solid #cbd5e1; border-radius:10px; padding:14px; margin-bottom:14px;">
+        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
+          <b style="font-size:12px; color:var(--metro-blue);">3. Additional Expenses (Transport, Delivery, Installation, etc.)</b>
+          <select id="fmExtraExpToggle" onchange="fmToggleExtraExpenses(this.value)" style="width:auto; margin:0; padding:6px 10px; font-size:12px;">
+            <option value="NO" ${!fmHasExtraExpenses ? "selected" : ""}>No Additional Expenses</option>
+            <option value="YES" ${fmHasExtraExpenses ? "selected" : ""}>Yes, Add Expenses</option>
+          </select>
+        </div>
+        <div id="fmExtraExpSection" class="${fmHasExtraExpenses ? "" : "hidden"}" style="margin-top:10px;">
+          <div style="display:grid; grid-template-columns: 2fr 1fr 1.5fr auto; gap:8px; align-items:end;">
+            <input id="fmExpDescInp" placeholder="Description (e.g. Auto transport)" style="margin:0;">
+            <input id="fmExpAmtInp" type="number" min="1" step="0.01" placeholder="Amount (₹)" style="margin:0;">
+            <input id="fmExpBillFile" type="file" accept="image/*,application/pdf" style="margin:0; padding:8px; font-size:11px;">
+            <button onclick="fmAddExtraExpense()" class="info" style="height:42px;">+ Add</button>
+          </div>
+          <div id="fmExtraExpList" style="margin-top:10px;"></div>
+        </div>
+      </div>
+
+      <!-- STEP 7, 8, 9, 10: HOD PAYMENT RECONCILIATION & REMAINING MONEY -->
+      <div id="fmReconSummaryBox" style="background:#fff; border:2px solid var(--metro-blue); border-radius:10px; padding:14px; margin-bottom:14px;"></div>
+
+      <button id="fmBtnFinalizeRecon" onclick="fmCommitStage4Reconciliation()" class="success" style="width:100%; padding:14px; font-weight:900;">
+        <i class="fas fa-check-double"></i> Post Separate Debits & Proceed to Closing Signature
+      </button>
+    `;
+    fmRefreshStage4Tables();
+  }
+
+  window.fmStartInlineQrScanner = function () {
+    const el = document.getElementById("fmInlineQrReader");
+    el.classList.remove("hidden");
+    if (fmQrScannerInst) return;
+    fmQrScannerInst = new Html5QrcodeScanner("fmInlineQrReader", { fps: 10, qrbox: 220 });
+    fmQrScannerInst.render((decodedText) => {
+      fmStopInlineQrScanner();
+      window.fmLookupAndAddAsset(decodedText);
+    }, () => {});
+  };
+
+  function fmStopInlineQrScanner() {
+    if (fmQrScannerInst) {
+      try { fmQrScannerInst.clear(); } catch (_) {}
+      fmQrScannerInst = null;
+    }
+    document.getElementById("fmInlineQrReader")?.classList.add("hidden");
+  }
+
+  window.fmLookupAndAddAsset = async function (rawTag) {
+    const tag = String(rawTag || "").trim();
+    const statusEl = document.getElementById("fmQrLookupStatus");
+    if (!tag) return alert("Enter or scan an Asset Tag ID.");
+    if (fmScannedAssets.some(a => a.barcode === tag)) {
+      statusEl.innerHTML = `<span style="color:#d97706;">Tag ${esc(tag)} is already in the price-matching table.</span>`;
+      return;
+    }
+    statusEl.innerHTML = `<span style="color:#2563eb;">Fetching ${esc(tag)} from Asset Tracking DB...</span>`;
+
+    const snap = await window.fmFirebase.get(window.projectAwareRef("inventory"));
+    let found = null;
+    if (snap.exists()) {
+      snap.forEach(ch => {
+        const v = ch.val();
+        if (v && String(v.barcode || "").trim().toLowerCase() === tag.toLowerCase()) {
+          found = { key: ch.key, ...v };
+        }
+      });
+    }
+    if (!found) {
+      statusEl.innerHTML = `<span style="color:#dc2626;">Asset Tag "${esc(tag)}" not found in Asset Tracking inventory.</span>`;
+      return;
+    }
+
+    const qty = found.isStationery ? Math.max(1, Number(found.initialQty || found.availableQty || 1)) : 1;
+    const unitPrice = Number(found.purchasePrice || 0);
+    fmScannedAssets.push({
+      key: found.key,
+      barcode: found.barcode,
+      name: found.item || "Unnamed Asset",
+      qty,
+      unitPrice,
+      total: qty * unitPrice,
+      checked: true
+    });
+    document.getElementById("fmManualQrTag").value = "";
+    statusEl.innerHTML = `<span style="color:#059669;">Fetched: ${esc(found.item)} — ${qty} × ${money(unitPrice)} = ${money(qty * unitPrice)}</span>`;
+    fmRefreshStage4Tables();
+  };
+
+  window.fmToggleAssetCheck = (idx, isChecked) => {
+    fmScannedAssets[idx].checked = isChecked;
+    fmRefreshStage4Tables();
+  };
+  window.fmRemoveScannedAsset = (idx) => {
+    fmScannedAssets.splice(idx, 1);
+    fmRefreshStage4Tables();
+  };
+
+  window.fmToggleExtraExpenses = (val) => {
+    fmHasExtraExpenses = (val === "YES");
+    if (!fmHasExtraExpenses) fmExtraExpenses = [];
+    document.getElementById("fmExtraExpSection").classList.toggle("hidden", !fmHasExtraExpenses);
+    fmRefreshStage4Tables();
+  };
+
+  window.fmAddExtraExpense = function () {
+    const desc = document.getElementById("fmExpDescInp").value.trim();
+    const amount = Number(document.getElementById("fmExpAmtInp").value || 0);
+    const file = document.getElementById("fmExpBillFile").files[0];
+    if (!desc || amount <= 0) return alert("Enter expense description and valid amount.");
+    if (!file) return alert("Supporting bill file is required for every additional expense.");
+
+    const reader = new FileReader();
+    reader.onload = (e) => {
+      fmExtraExpenses.push({ desc, amount, billName: file.name, billData: e.target.result });
+      document.getElementById("fmExpDescInp").value = "";
+      document.getElementById("fmExpAmtInp").value = "";
+      document.getElementById("fmExpBillFile").value = "";
+      fmRefreshStage4Tables();
+    };
+    reader.readAsDataURL(file);
+  };
+
+  window.fmRemoveExtraExpense = (idx) => {
+    fmExtraExpenses.splice(idx, 1);
+    fmRefreshStage4Tables();
+  };
+
+  window.fmSetRemDisposition = (val) => {
+    fmRemDisposition = val;
+    fmRefreshStage4Tables();
+  };
+
+  function fmRefreshStage4Tables() {
+    // 1. Price-matching table
+    const tWrap = document.getElementById("fmPriceMatchTableWrap");
+    const qrTotal = fmScannedAssets.filter(a => a.checked).reduce((s, a) => s + Number(a.total || 0), 0);
+    if (!fmScannedAssets.length) {
+      tWrap.innerHTML = `<p style="color:#64748b; padding:12px; margin:0; text-align:center;">No QR assets scanned yet. Scan or fetch tags above.</p>`;
+    } else {
+      tWrap.innerHTML = `
+        <table>
+          <thead><tr><th style="width:40px;">Verify</th><th>Tag ID</th><th>Registered Asset</th><th>Qty</th><th>Unit Price</th><th>Qty × Unit</th><th></th></tr></thead>
+          <tbody>
+            ${fmScannedAssets.map((a, i) => `<tr>
+              <td style="text-align:center;"><input type="checkbox" ${a.checked ? "checked" : ""} onchange="fmToggleAssetCheck(${i}, this.checked)" style="width:18px;height:18px;margin:0;"></td>
+              <td><code>${esc(a.barcode)}</code></td>
+              <td><b>${esc(a.name)}</b></td>
+              <td>${a.qty}</td>
+              <td>${money(a.unitPrice)}</td>
+              <td><b>${money(a.total)}</b></td>
+              <td><button class="danger" onclick="fmRemoveScannedAsset(${i})" style="padding:4px 8px;font-size:10px;">&times;</button></td>
+            </tr>`).join("")}
+            <tr style="background:#f8fafc; font-weight:900;">
+              <td colspan="5" style="text-align:right;">VERIFIED QR ASSETS TOTAL:</td>
+              <td colspan="2" style="color:#0f172a;">${money(qrTotal)}</td>
+            </tr>
+          </tbody>
+        </table>`;
+    }
+
+    // 2. Additional expenses list
+    const expList = document.getElementById("fmExtraExpList");
+    const expTotal = fmExtraExpenses.reduce((s, e) => s + Number(e.amount || 0), 0);
+    if (expList) {
+      expList.innerHTML = fmExtraExpenses.length ? `
+        <table><thead><tr><th>Description</th><th>Amount</th><th>Supporting Bill</th><th></th></tr></thead>
+        <tbody>${fmExtraExpenses.map((e, i) => `<tr>
+          <td>${esc(e.desc)}</td><td><b>${money(e.amount)}</b></td><td><span class="fm-badge closed">${esc(e.billName)}</span></td>
+          <td><button class="danger" onclick="fmRemoveExtraExpense(${i})" style="padding:4px 8px;font-size:10px;">&times;</button></td>
+        </tr>`).join("")}</tbody></table>` : "";
+    }
+
+    // 3. HOD Payment Reconciliation & Remaining Money
+    const f = computeCaseFinancials(fmActiveCaseData);
+    const totalAvailable = f.totalReceived; // HOD Payment + Teacher Contributions
+    const combinedSpend = qrTotal + expTotal;
+    const diff = totalAvailable - combinedSpend;
+    const isMismatch = diff < -0.01;
+
+    const reconBox = document.getElementById("fmReconSummaryBox");
+    reconBox.innerHTML = `
+      <b style="font-size:12px; color:var(--metro-blue);">4. HOD Payment Verification & Remaining Money Decision</b>
+      <div style="display:grid; grid-template-columns:repeat(auto-fit,minmax(160px,1fr)); gap:10px; margin:10px 0; font-size:12px;">
+        <div style="background:#f8fafc; padding:10px; border-radius:8px;">HOD + Teacher Received<br><b style="font-size:16px;">${money(totalAvailable)}</b><br><small>Ref: ${esc(fmActiveCaseData.disbursement?.refNo || "N/A")}</small></div>
+        <div style="background:#f8fafc; padding:10px; border-radius:8px;">QR Assets (${fmScannedAssets.filter(a=>a.checked).length})<br><b style="font-size:16px;">${money(qrTotal)}</b></div>
+        <div style="background:#f8fafc; padding:10px; border-radius:8px;">Additional Expenses<br><b style="font-size:16px;">${money(expTotal)}</b></div>
+        <div style="background:${isMismatch ? '#fee2e2' : '#ecfdf5'}; padding:10px; border-radius:8px; color:${isMismatch ? '#991b1b' : '#065f46'};">
+          ${isMismatch ? "MISMATCH (OVERSPEND)" : "REMAINING BALANCE"}<br><b style="font-size:16px;">${money(diff)}</b>
+        </div>
+      </div>
+      ${isMismatch ? `<div style="color:#b91c1c; font-weight:800; font-size:12px;">Reconciliation failed: Total spend (${money(combinedSpend)}) exceeds HOD + Teacher funds (${money(totalAvailable)}). Adjust items or record teacher contribution before continuing.</div>` : ""}
+      ${diff > 0.01 ? `
+        <div style="margin-top:10px; padding-top:10px; border-top:1px solid #e2e8f0;">
+          <label style="font-size:11px; font-weight:800;">WHAT HAPPENS TO THE REMAINING ${money(diff)}?</label>
+          <select id="fmRemDecisionSel" onchange="fmSetRemDisposition(this.value)">
+            <option value="RETAIN" ${fmRemDisposition === "RETAIN" ? "selected" : ""}>Retain in Project Funds (No second credit posted)</option>
+            <option value="RETURN_HOD" ${fmRemDisposition === "RETURN_HOD" ? "selected" : ""}>Return to HOD's Source Account (Posts return debit)</option>
+          </select>
+          <input id="fmRemRefInp" placeholder="${fmRemDisposition === 'RETURN_HOD' ? 'Return Bank/UPI Transaction Ref (Required)' : 'Retention Remark / Approval Note (Required)'}">
+        </div>` : ""}
+    `;
+    document.getElementById("fmBtnFinalizeRecon").disabled = isMismatch || fmScannedAssets.filter(a => a.checked).length === 0;
+  }
+
+  window.fmCommitStage4Reconciliation = async function () {
+    const verifiedAssets = fmScannedAssets.filter(a => a.checked);
+    if (!verifiedAssets.length) return alert("Tick at least one verified QR asset.");
+    if (fmHasExtraExpenses && !fmExtraExpenses.length) return alert("Add at least one additional expense or switch to 'No Additional Expenses'.");
+
+    const f = computeCaseFinancials(fmActiveCaseData);
+    const qrTotal = verifiedAssets.reduce((s, a) => s + Number(a.total || 0), 0);
+    const expTotal = fmExtraExpenses.reduce((s, e) => s + Number(e.amount || 0), 0);
+    const remaining = f.totalReceived - (qrTotal + expTotal);
+    if (remaining < -0.01) return alert("Cannot proceed: figures do not reconcile.");
+
+    let remainingFunds = { amount: Math.max(0, remaining), decision: "NIL", refNo: "Exact Match" };
+    if (remaining > 0.01) {
+      const decision = document.getElementById("fmRemDecisionSel").value;
+      const refNo = document.getElementById("fmRemRefInp").value.trim();
+      if (!refNo) return alert("Enter transaction reference or retention note for the remaining money.");
+      remainingFunds = { amount: remaining, decision, refNo, recordedAt: Date.now() };
+    }
+
+    const now = Date.now();
+    const ledgerRefs = [...toArr(fmActiveCaseData.ledgerRefs)];
+
+    // 1. Separate DEBIT for QR Asset Purchases
+    const assetFinRef = await window.fmFirebase.push(window.projectAwareRef("finance"), {
+      type: "DEBIT", amount: qrTotal, caseId: fmActiveCaseData.caseId,
+      desc: `QR Asset Purchases (${verifiedAssets.length} items) - ${fmActiveCaseData.caseId}`,
+      mode: "Asset Purchase", status: "Approved", by: window.currentUser?.email || "Admin", timestamp: now
+    });
+    ledgerRefs.push({ key: assetFinRef.key, type: "DEBIT", category: "QR_ASSETS", amount: qrTotal, desc: `QR Asset Purchases (${verifiedAssets.length} assets)`, status: "Approved" });
+
+    // 2. Separate DEBIT for Additional Expenses (if any)
+    if (expTotal > 0) {
+      const expFinRef = await window.fmFirebase.push(window.projectAwareRef("finance"), {
+        type: "DEBIT", amount: expTotal, caseId: fmActiveCaseData.caseId,
+        desc: `Additional Expenses (${fmExtraExpenses.length} entries) - ${fmActiveCaseData.caseId}`,
+        mode: "Additional Expense", status: "Approved", by: window.currentUser?.email || "Admin", timestamp: now + 1
+      });
+      ledgerRefs.push({ key: expFinRef.key, type: "DEBIT", category: "EXTRA_EXPENSE", amount: expTotal, desc: `Additional Expenses (${fmExtraExpenses.map(e=>e.desc).join(", ")})`, status: "Approved" });
+    }
+
+    // 3. Remaining Money: ONLY debit if returned to HOD; NEVER credit twice if retained!
+    if (remaining > 0.01 && remainingFunds.decision === "RETURN_HOD") {
+      const retFinRef = await window.fmFirebase.push(window.projectAwareRef("finance"), {
+        type: "DEBIT", amount: remaining, caseId: fmActiveCaseData.caseId,
+        desc: `Unused Funds Returned to HOD - ${fmActiveCaseData.caseId} (Ref: ${remainingFunds.refNo})`,
+        mode: "Return to HOD", status: "Approved", by: window.currentUser?.email || "Admin", timestamp: now + 2
+      });
+      ledgerRefs.push({ key: retFinRef.key, type: "DEBIT", category: "HOD_RETURN", amount: remaining, desc: `Returned to HOD (Ref: ${remainingFunds.refNo})`, status: "Approved" });
+    }
+
+    await fmAppendUpdate({
+      qrReconciliation: {
+        verifiedCount: verifiedAssets.length,
+        verifiedTotal: qrTotal,
+        assets: verifiedAssets,
+        tags: verifiedAssets.map(a => a.barcode),
+        refId: assetFinRef.key
+      },
+      additionalExpenses: fmExtraExpenses,
+      remainingFunds,
+      ledgerRefs,
+      status: "READY_TO_CLOSE"
+    }, "QR Assets, Expenses & HOD Payment Reconciled", `QR Assets: ${money(qrTotal)}, Extra Exp: ${money(expTotal)}, Remaining: ${money(remaining)} (${remainingFunds.decision}).`);
+  };
+
+  /* ==========================================================================
+     STAGE 5: CLOSING OFFICER DRAWN SIGNATURE & FINAL CLOSURE
+     ========================================================================== */
+  function fmRenderStage5Signature(container, allGatesPassed) {
+    fmSigHasStroke = false;
+    container.innerHTML = `
+      <div class="fm-section-title"><span>Stage 5: Authorised Closing Officer Signature</span></div>
+      <p style="font-size:12px; color:#475569; margin-top:0;">Sign below after verifying all bills, QR assets, additional expenses, and HOD payment figures.</p>
+      <canvas id="fmClosingSigCanvas" width="460" height="130" style="border:2px dashed #94a3b8; border-radius:8px; background:#fff; touch-action:none; max-width:100%; display:block; margin-bottom:10px;"></canvas>
+      <div style="display:flex; gap:10px;">
+        <button onclick="fmClearClosingSig()" class="secondary">Clear Signature</button>
+        <button onclick="fmCloseCase()" class="success" style="flex:1;" ${allGatesPassed ? "" : "disabled"}>
+          <i class="fas fa-lock"></i> Sign & Mark CASE CLOSED
+        </button>
+      </div>`;
+
+    const canvas = document.getElementById("fmClosingSigCanvas");
+    const ctx = canvas.getContext("2d");
+    ctx.lineWidth = 2.5; ctx.lineCap = "round"; ctx.strokeStyle = "#0f172a";
+    let drawing = false;
+    const pos = (e) => {
+      const r = canvas.getBoundingClientRect();
+      return { x: (e.clientX - r.left) * (canvas.width / r.width), y: (e.clientY - r.top) * (canvas.height / r.height) };
+    };
+    canvas.addEventListener("pointerdown", (e) => { drawing = true; fmSigHasStroke = true; canvas.setPointerCapture(e.pointerId); const p = pos(e); ctx.beginPath(); ctx.moveTo(p.x, p.y); });
+    canvas.addEventListener("pointermove", (e) => { if (!drawing) return; const p = pos(e); ctx.lineTo(p.x, p.y); ctx.stroke(); });
+    canvas.addEventListener("pointerup", () => { drawing = false; });
+  }
+
+  window.fmClearClosingSig = () => {
+    const c = document.getElementById("fmClosingSigCanvas");
+    if (c) c.getContext("2d").clearRect(0, 0, c.width, c.height);
+    fmSigHasStroke = false;
+  };
+
+  window.fmCloseCase = async function () {
+    const gates = evaluateClosureGates(fmActiveCaseData);
+    if (!gates.every(g => g.ok)) return alert("Cannot close case: complete all readiness gates first.");
+    if (!fmSigHasStroke) return alert("Authorised closing officer signature is required before closing.");
+    const sigData = document.getElementById("fmClosingSigCanvas").toDataURL("image/png");
+    const now = Date.now();
+    await fmAppendUpdate({
+      status: "CASE_CLOSED",
+      closure: {
+        by: window.currentUser?.name || window.currentUser?.email || "Authority",
+        uid: window.currentUser?.uid || "",
+        role: window.isAdmin ? "System Administrator / Closure Authority" : "Case Closure Officer",
+        status: "APPROVED & CLOSED",
+        signatureData: sigData,
+        timestamp: now
+      }
+    }, "Case Officially Closed", "Signed by Authorised Closing Officer. All financial, QR, and ledger gates passed.");
+  };
+
+  /* --- SHARED HELPERS & STAGES 1-3 + REWORK --- */
   async function fmAppendUpdate(patch, action, comment) {
     const tl = [...toArr(fmActiveCaseData.timeline)];
     tl.push({ timestamp: Date.now(), action, by: window.currentUser?.name || window.currentUser?.email || "Officer", comment });
@@ -23173,18 +23531,14 @@ window.mrpspDownloadPaidReceipt=function(requestKey){
     await window.fmOpenCase(fmActiveCaseKey);
   }
 
-  /* --- NON-DESTRUCTIVE REOPEN & ARCHIVE LOGIC --- */
-  window.fmOpenReopenModal = function () {
-    document.getElementById("fmReopenReason").value = "";
-    document.getElementById("fmReopenModal").classList.remove("hidden");
-  };
+  window.fmOpenReopenModal = () => { document.getElementById("fmReopenReason").value = ""; document.getElementById("fmReopenModal").classList.remove("hidden"); };
   window.fmCloseReopenModal = () => document.getElementById("fmReopenModal").classList.add("hidden");
 
   window.fmConfirmReopenCase = async function () {
-    if (!window.isAdmin) return alert("Administrator authorization required to reopen a case.");
+    if (!window.isAdmin) return alert("Administrator authorization required.");
     const reason = document.getElementById("fmReopenReason").value.trim();
     const targetStage = document.getElementById("fmReopenStage").value;
-    if (reason.length < 5) return alert("Enter a clear reason for reopening (minimum 5 characters).");
+    if (reason.length < 5) return alert("Enter a clear reason for reopening.");
 
     const c = fmActiveCaseData;
     const now = Date.now();
@@ -23192,93 +23546,100 @@ window.mrpspDownloadPaidReceipt=function(requestKey){
     const prevItems = toArr(c.items);
     const prevLedger = [...toArr(c.ledgerRefs)];
     const prevInvoices = [...new Set(prevItems.map(i => i.invoiceNo).filter(Boolean))].join(", ") || "Not recorded";
-    const prevQrTags = toArr(c.qrReconciliation?.tags);
-    const prevQrTotal = Number(c.qrReconciliation?.verifiedTotal || 0);
-
-    // 1. Snapshot current version into immutable archive
     const versionNum = archives.length + 1;
+
     archives.push({
-      version: versionNum,
-      archivedAt: now,
-      reason,
-      reopenedBy: window.currentUser?.name || window.currentUser?.email || "Admin",
-      reopenedByUid: window.currentUser?.uid || "",
-      previousStatus: c.status,
-      reworkTargetStage: targetStage,
+      version: versionNum, archivedAt: now, reason,
+      reopenedBy: window.currentUser?.name || "Admin", previousStatus: c.status,
       previousInvoices: prevInvoices,
-      previousQrTotal: prevQrTotal,
-      previousQrTags: prevQrTags,
-      previousClosure: c.closure || null,
-      previousItems: prevItems
+      previousQrTotal: Number(c.qrReconciliation?.verifiedTotal || 0),
+      previousQrTags: toArr(c.qrReconciliation?.tags),
+      previousClosure: c.closure || null
     });
 
-    // 2. Non-destructive accounting reversal for any active DEBIT (never deletes finance rows)
     const updatedLedger = prevLedger.map(l => ({ ...l }));
     for (const entry of updatedLedger) {
       if (entry.type === "DEBIT" && !entry.reversed) {
         const revRef = await window.fmFirebase.push(window.projectAwareRef("finance"), {
-          type: "CREDIT",
-          amount: Number(entry.amount || 0),
-          caseId: c.caseId,
-          desc: `REVERSAL (Rework Restart ${versionNum}) of ${entry.key} — ${reason}`,
-          mode: "Audit Reversal",
-          status: "Approved",
-          by: window.currentUser?.email || "Admin",
-          timestamp: now
+          type: "CREDIT", amount: Number(entry.amount || 0), caseId: c.caseId,
+          desc: `REVERSAL (Rework v${versionNum}) of ${entry.key} — ${reason}`,
+          mode: "Audit Reversal", status: "Approved", by: window.currentUser?.email || "Admin", timestamp: now
         });
         entry.reversed = true;
         entry.reversalKey = revRef.key;
-        updatedLedger.push({
-          key: revRef.key, type: "CREDIT", amount: Number(entry.amount || 0),
-          desc: `Audit Reversal for Rework v${versionNum}`, status: "Approved"
-        });
+        updatedLedger.push({ key: revRef.key, type: "CREDIT", amount: Number(entry.amount || 0), desc: `Audit Reversal for Rework v${versionNum}`, status: "Approved" });
       }
     }
 
-    // 3. Reset only the active fields for the chosen restart stage
-    const resetItems = prevItems.map(it => {
-      if (targetStage === "BILL_PENDING") {
-        return { ...it, invoiceNo: "", purchaseDate: "", billUploaded: false, billVerified: false, assetTag: "", qrVerified: false, ledgerStatus: "Rework Pending" };
-      }
-      return { ...it, assetTag: "", qrVerified: false, ledgerStatus: "QR Rework Pending" };
-    });
+    const resetItems = prevItems.map(it => targetStage === "BILL_PENDING"
+      ? { ...it, invoiceNo: "", purchaseDate: "", billUploaded: false, billVerified: false, ledgerStatus: "Rework Pending" }
+      : { ...it, ledgerStatus: "QR Rework Pending" });
 
     window.fmCloseReopenModal();
     await fmAppendUpdate({
-      status: targetStage,
-      reworkCount: versionNum,
-      reworkArchive: archives,
-      ledgerRefs: updatedLedger,
-      items: resetItems,
-      qrReconciliation: { verifiedCount: 0, verifiedTotal: 0, tags: [], refId: "" },
-      closure: null
-    }, "CASE REOPENED FOR NON-DESTRUCTIVE REWORK", `Restart ${versionNum} -> ${targetStage}. Prior bills (${prevInvoices}), QR tags, and ledger entries archived cleanly. Reason: ${reason}`);
+      status: targetStage, reworkCount: versionNum, reworkArchive: archives,
+      ledgerRefs: updatedLedger, items: resetItems,
+      qrReconciliation: { verifiedCount: 0, verifiedTotal: 0, assets: [], tags: [], refId: "" },
+      additionalExpenses: [], remainingFunds: null, closure: null
+    }, "CASE REOPENED FOR NON-DESTRUCTIVE REWORK", `Restart ${versionNum} -> ${targetStage}. Reason: ${reason}`);
   };
 
-  /* --- STAGE ACTION HANDLERS --- */
   window.fmToggleTeacherForm = () => document.getElementById("fmTeacherFormWrap").classList.toggle("hidden");
 
   window.fmSaveTeacherContribution = async function () {
-    const name = document.getElementById("fmTcName").value.trim();
-    const uid = document.getElementById("fmTcUid").value.trim();
-    const amount = Number(document.getElementById("fmTcAmount").value || 0);
-    const date = document.getElementById("fmTcDate").value;
-    const mode = document.getElementById("fmTcMode").value;
-    const refNo = document.getElementById("fmTcRef").value.trim();
-    if (!name || !uid || amount <= 0 || !date || !refNo) return alert("Fill all teacher contribution fields.");
+  // 1. Recover active case if fmActiveCaseData is null
+  if (!fmActiveCaseData || !fmActiveCaseKey) {
+    const titleCaseId = (document.getElementById("fmCaseIdTitle")?.innerText || "").trim();
+    if (titleCaseId && titleCaseId !== "FM-XXXX") {
+      const snap = await window.fmFirebase.get(window.projectAwareRef("office_fund_cases"));
+      if (snap.exists()) {
+        snap.forEach(ch => {
+          const val = ch.val();
+          if (val && val.caseId === titleCaseId) {
+            fmActiveCaseKey = ch.key;
+            fmActiveCaseData = val;
+          }
+        });
+      }
+    }
+  }
 
-    const finRef = await window.fmFirebase.push(window.projectAwareRef("finance"), {
-      type: "CREDIT", amount, caseId: fmActiveCaseData.caseId,
-      desc: `Teacher Contribution (${name}) - ${fmActiveCaseData.caseId}`,
-      mode, status: "Approved", by: window.currentUser?.email || "Admin", timestamp: Date.now()
-    });
+  // 2. If still null, stop cleanly instead of throwing TypeError
+  if (!fmActiveCaseData || !fmActiveCaseKey) {
+    return alert("No active fund case is loaded. Please go back to the queue and click 'Open Case' first.");
+  }
 
-    const teachers = [...toArr(fmActiveCaseData.teacherContributions), { name, uid, amount, date, mode, refNo, ledgerKey: finRef.key, status: "Verified" }];
-    const ledgerRefs = [...toArr(fmActiveCaseData.ledgerRefs), { key: finRef.key, type: "CREDIT", amount, desc: `Teacher Contribution - ${name}`, status: "Approved" }];
+  const name = document.getElementById("fmTcName").value.trim();
+  const uid = document.getElementById("fmTcUid").value.trim();
+  const amount = Number(document.getElementById("fmTcAmount").value || 0);
+  const date = document.getElementById("fmTcDate").value;
+  const mode = document.getElementById("fmTcMode").value;
+  const refNo = document.getElementById("fmTcRef").value.trim();
+  if (!name || !uid || amount <= 0 || !date || !refNo) {
+    return alert("Fill all teacher contribution fields.");
+  }
 
-    await fmAppendUpdate({ teacherContributions: teachers, ledgerRefs }, "Teacher Contribution Recorded", `${name} contributed ${money(amount)} (Ref: ${refNo}).`);
-    document.getElementById("fmTeacherFormWrap").classList.add("hidden");
-  };
+  const finRef = await window.fmFirebase.push(window.projectAwareRef("finance"), {
+    type: "CREDIT",
+    amount,
+    caseId: fmActiveCaseData.caseId,
+    desc: `Teacher Contribution (${name}) - ${fmActiveCaseData.caseId}`,
+    mode,
+    status: "Approved",
+    by: window.currentUser?.email || "Admin",
+    timestamp: Date.now()
+  });
+
+  const teachers = [...toArr(fmActiveCaseData.teacherContributions), { name, uid, amount, date, mode, refNo, ledgerKey: finRef.key, status: "Verified" }];
+  const ledgerRefs = [...toArr(fmActiveCaseData.ledgerRefs), { key: finRef.key, type: "CREDIT", amount, desc: `Teacher Contribution - ${name}`, status: "Approved" }];
+
+  await fmAppendUpdate(
+    { teacherContributions: teachers, ledgerRefs },
+    "Teacher Contribution Recorded",
+    `${name} contributed ${money(amount)} (Ref: ${refNo}).`
+  );
+  document.getElementById("fmTeacherFormWrap").classList.add("hidden");
+};
 
   window.fmSaveQuotation = async function () {
     const name = document.getElementById("fmVenName").value.trim();
@@ -23296,20 +23657,20 @@ window.mrpspDownloadPaidReceipt=function(requestKey){
   window.fmSaveDisbursement = async function () {
     const amount = Number(document.getElementById("fmDisbAmt").value || 0);
     const refNo = document.getElementById("fmDisbRef").value.trim();
-    if (amount <= 0 || !refNo) return alert("Enter disbursed amount and reference/UTR.");
+    if (amount <= 0 || !refNo) return alert("Enter HOD payment amount and transaction reference.");
+    // Guard: Original HOD payment must NOT be credited twice
+    if (fmActiveCaseData.disbursement?.ledgerKey) return alert("HOD payment was already credited for this case.");
 
     const finRef = await window.fmFirebase.push(window.projectAwareRef("finance"), {
       type: "CREDIT", amount, caseId: fmActiveCaseData.caseId,
-      desc: `Office Fund Disbursed - ${fmActiveCaseData.caseId} (Ref: ${refNo})`,
-      mode: "Transfer", status: "Approved", by: window.currentUser?.email || "Admin", timestamp: Date.now()
+      desc: `HOD Payment Disbursed - ${fmActiveCaseData.caseId} (Ref: ${refNo})`,
+      mode: "HOD Transfer", status: "Approved", by: window.currentUser?.email || "Admin", timestamp: Date.now()
     });
-    const ledgerRefs = [...toArr(fmActiveCaseData.ledgerRefs), { key: finRef.key, type: "CREDIT", amount, desc: `Disbursement Ref ${refNo}`, status: "Approved" }];
-
+    const ledgerRefs = [...toArr(fmActiveCaseData.ledgerRefs), { key: finRef.key, type: "CREDIT", category: "HOD_PAYMENT", amount, desc: `HOD Payment Ref ${refNo}`, status: "Approved" }];
     await fmAppendUpdate({
-      disbursement: { amount, refNo, by: window.currentUser?.name || "Officer", timestamp: Date.now() },
-      ledgerRefs,
-      status: "BILL_PENDING"
-    }, "Funds Disbursed", `Disbursed ${money(amount)} | Ref/Txn: ${refNo}`);
+      disbursement: { amount, refNo, ledgerKey: finRef.key, by: window.currentUser?.name || "Officer", timestamp: Date.now() },
+      ledgerRefs, status: "BILL_PENDING"
+    }, "HOD Payment Recorded & Credited", `Disbursed ${money(amount)} | Ref/Txn: ${refNo}`);
   };
 
   window.fmSavePurchaseBill = async function () {
@@ -23317,54 +23678,12 @@ window.mrpspDownloadPaidReceipt=function(requestKey){
     const purchaseDate = document.getElementById("fmInvDate").value;
     if (!invoiceNo || !purchaseDate) return alert("Invoice number and date are required.");
     const items = toArr(fmActiveCaseData.items).map(it => ({
-      ...it, invoiceNo, purchaseDate, billUploaded: true, billVerified: true, ledgerStatus: "Bill Verified"
+      ...it, invoiceNo, purchaseDate, billUploaded: true, billVerified: true, ledgerStatus: "Bill Approved"
     }));
-    await fmAppendUpdate({ items, status: "QR_PENDING" }, "Purchase Bill Verified", `Invoice ${invoiceNo} dated ${purchaseDate} verified.`);
+    await fmAppendUpdate({ items, status: "QR_PENDING" }, "Purchase Bill Approved", `Invoice ${invoiceNo} dated ${purchaseDate} approved.`);
   };
 
-  window.fmSaveQrReconciliation = async function () {
-    const raw = document.getElementById("fmQrTagsInput").value.trim();
-    const tags = raw.split(",").map(s => s.trim()).filter(Boolean);
-    const items = toArr(fmActiveCaseData.items);
-    if (tags.length < items.length) return alert(`Enter at least ${items.length} comma-separated Asset QR tags (1 per item).`);
-
-    const updatedItems = items.map((it, idx) => ({
-      ...it, assetTag: tags[idx], qrVerified: true, ledgerStatus: "Verified & Posted"
-    }));
-    const spendTotal = updatedItems.reduce((s, it) => s + Number(it.actualTotal || it.total || 0), 0);
-
-    const finRef = await window.fmFirebase.push(window.projectAwareRef("finance"), {
-      type: "DEBIT", amount: spendTotal, caseId: fmActiveCaseData.caseId,
-      desc: `Verified Purchase Expenditure - ${fmActiveCaseData.caseId}`,
-      mode: "Settlement", status: "Approved", by: window.currentUser?.email || "Admin", timestamp: Date.now()
-    });
-    const ledgerRefs = [...toArr(fmActiveCaseData.ledgerRefs), { key: finRef.key, type: "DEBIT", amount: spendTotal, desc: `Verified Purchase (${tags.length} QR assets)`, status: "Approved" }];
-
-    await fmAppendUpdate({
-      items: updatedItems,
-      qrReconciliation: { verifiedCount: updatedItems.length, verifiedTotal: spendTotal, tags, refId: finRef.key },
-      ledgerRefs,
-      status: "READY_TO_CLOSE"
-    }, "QR Assets Reconciled & Ledger Debited", `${updatedItems.length} assets verified (${money(spendTotal)}).`);
-  };
-
-  window.fmCloseCase = async function () {
-    const gates = evaluateClosureGates(fmActiveCaseData);
-    if (!gates.every(g => g.ok)) return alert("Cannot close case: complete all readiness gates first.");
-    const now = Date.now();
-    await fmAppendUpdate({
-      status: "CASE_CLOSED",
-      closure: {
-        by: window.currentUser?.name || window.currentUser?.email || "Authority",
-        uid: window.currentUser?.uid || "",
-        role: window.isAdmin ? "System Administrator / Closure Authority" : "Case Closure Officer",
-        status: "APPROVED & CLOSED",
-        timestamp: now
-      }
-    }, "Case Officially Closed", "All financial, QR, and ledger gates passed.");
-  };
-
-  /* --- PRINTABLE ZERO-BLANK CLOSURE REPORT (WITH REWORK ARCHIVE) --- */
+  /* --- COMPLETE PDF CLOSURE REPORT --- */
   window.fmPrintClosureReport = function () {
     const c = fmActiveCaseData;
     const f = computeCaseFinancials(c);
@@ -23377,31 +23696,31 @@ window.mrpspDownloadPaidReceipt=function(requestKey){
       <h1>METRO RAILWAY PLATFORM SAFETY PROJECT</h1>
       <h2>OFFICIAL OFFICE FUND CASE CLOSURE REPORT — ${esc(c.caseId)} (${esc(c.status)})</h2>
       <div class="grid">
-        <div class="box"><b>Applicant:</b> ${esc(c.applicantName)} (${esc(c.applicantUid)})<br><b>Purpose:</b> ${esc(c.purpose)}<br><b>Request Date:</b> ${esc(c.requestDate)}</div>
-        <div class="box"><b>Disbursed:</b> ${money(f.disbursed)} (Ref: ${esc(c.disbursement?.refNo || "Pending")})<br><b>Teacher Contributions:</b> ${money(f.teacherTotal)}<br><b>Verified Expenditure:</b> ${money(f.verifiedSpend)}<br><b>Remaining Budget:</b> ${money(f.remaining)}</div>
+        <div class="box"><b>Applicant:</b> ${esc(c.applicantName)} (${esc(c.applicantUid)})<br><b>Purpose:</b> ${esc(c.purpose)}<br><b>Vendor:</b> ${esc(c.vendor?.name || "N/A")}</div>
+        <div class="box"><b>HOD Payment:</b> ${money(f.disbursed)} (Ref: ${esc(c.disbursement?.refNo || "Pending")})<br><b>Teacher Contributions:</b> ${money(f.teacherTotal)}<br><b>Verified QR Assets:</b> ${money(f.qrVerifiedTotal)}<br><b>Additional Expenses:</b> ${money(f.extraExpenseTotal)}<br><b>Remaining Balance:</b> ${money(f.remaining)} (${esc(c.remainingFunds?.decision || "N/A")} — ${esc(c.remainingFunds?.refNo || "-")})</div>
       </div>
-      <h3>Teacher-wise Additional Contributions</h3>
-      <table><thead><tr><th>Teacher</th><th>UID</th><th>Amount</th><th>Date / Mode</th><th>Ref</th><th>Ledger Key</th></tr></thead>
-      <tbody>${f.teachers.length ? f.teachers.map(t => `<tr><td>${esc(t.name)}</td><td>${esc(t.uid)}</td><td>${money(t.amount)}</td><td>${esc(t.date)} / ${esc(t.mode)}</td><td>${esc(t.refNo)}</td><td>${esc(t.ledgerKey)}</td></tr>`).join("") : `<tr><td colspan="6">None recorded</td></tr>`}</tbody></table>
-      <h3>Item-wise Purchase & QR Register</h3>
-      <table><thead><tr><th>Description</th><th>Qty</th><th>Total</th><th>Invoice No.</th><th>Date</th><th>Asset Tag</th><th>Status</th></tr></thead>
-      <tbody>${f.items.map(it => `<tr><td>${esc(it.description)}</td><td>${it.qty}</td><td>${money(it.actualTotal || it.total)}</td><td>${esc(it.invoiceNo || "Pending")}</td><td>${esc(it.purchaseDate || "Pending")}</td><td>${esc(it.assetTag || "Pending")}</td><td>${esc(it.ledgerStatus)}</td></tr>`).join("")}</tbody></table>
-      <h3>Previous Closed Versions / Rework Archive</h3>
-      <table><thead><tr><th>Version</th><th>Archived</th><th>Reason</th><th>Prev Invoice(s)</th><th>Prev QR Total</th><th>Prev QR Tags</th><th>Prev Closure</th></tr></thead>
-      <tbody>${archives.length ? archives.map(a => `<tr><td>v${a.version}</td><td>${fmtDT(a.archivedAt)}</td><td>${esc(a.reason)}</td><td>${esc(a.previousInvoices)}</td><td>${money(a.previousQrTotal)}</td><td>${esc((a.previousQrTags || []).join(", ") || "None")}</td><td>${a.previousClosure ? esc(a.previousClosure.by) + " (" + fmtDT(a.previousClosure.timestamp) + ")" : "Not closed"}</td></tr>`).join("") : `<tr><td colspan="7">No prior reworked versions</td></tr>`}</tbody></table>
-      <h3>Project Funds Ledger References</h3>
+      <h3>Verified QR Asset Price-Matching Register</h3>
+      <table><thead><tr><th>Tag ID</th><th>Registered Asset</th><th>Qty</th><th>Unit Price</th><th>Qty × Unit</th></tr></thead>
+      <tbody>${f.qrAssets.length ? f.qrAssets.map(a => `<tr><td>${esc(a.barcode)}</td><td>${esc(a.name)}</td><td>${a.qty}</td><td>${money(a.unitPrice)}</td><td><b>${money(a.total)}</b></td></tr>`).join("") : `<tr><td colspan="5">No verified QR assets</td></tr>`}</tbody></table>
+      <h3>Additional Expenses</h3>
+      <table><thead><tr><th>Description</th><th>Amount</th><th>Supporting Bill</th></tr></thead>
+      <tbody>${f.expenses.length ? f.expenses.map(e => `<tr><td>${esc(e.desc)}</td><td><b>${money(e.amount)}</b></td><td>${esc(e.billName)}</td></tr>`).join("") : `<tr><td colspan="3">None recorded</td></tr>`}</tbody></table>
+      <h3>Project Funds Ledger References (No Double Credit)</h3>
       <table><thead><tr><th>Ledger Key</th><th>Type</th><th>Amount</th><th>Description</th><th>Status</th></tr></thead>
       <tbody>${ledger.length ? ledger.map(l => `<tr><td>${esc(l.key)}</td><td>${esc(l.type)}</td><td>${money(l.amount)}</td><td>${esc(l.desc)}</td><td>${l.reversed ? "Reversed (Rework)" : esc(l.status)}</td></tr>`).join("") : `<tr><td colspan="5">No ledger entries</td></tr>`}</tbody></table>
-      <div class="box"><b>Closure Authorisation:</b> ${esc(c.closure?.by || "Not closed")} | <b>UID:</b> ${esc(c.closure?.uid || "-")} | <b>Status:</b> ${esc(c.closure?.status || "OPEN")} | <b>Timestamp:</b> ${fmtDT(c.closure?.timestamp)}</div>
+      <h3>Previous Closed Versions / Rework Archive</h3>
+      <table><thead><tr><th>Ver</th><th>Archived</th><th>Reason</th><th>Prev Invoice(s)</th><th>Prev QR Total</th></tr></thead>
+      <tbody>${archives.length ? archives.map(a => `<tr><td>v${a.version}</td><td>${fmtDT(a.archivedAt)}</td><td>${esc(a.reason)}</td><td>${esc(a.previousInvoices)}</td><td>${money(a.previousQrTotal)}</td></tr>`).join("") : `<tr><td colspan="5">No prior reworked versions</td></tr>`}</tbody></table>
+      <div class="box">
+        <b>Closure Authorisation:</b> ${esc(c.closure?.by || "Not closed")} | <b>UID:</b> ${esc(c.closure?.uid || "-")} | <b>Timestamp:</b> ${fmtDT(c.closure?.timestamp)}<br>
+        ${c.closure?.signatureData ? `<img src="${c.closure.signatureData}" style="max-height:70px; margin-top:8px;">` : ""}
+      </div>
       <script>window.print();<\/script></body></html>`);
     w.document.close();
   };
 
-  // Auto-load dashboard whenever the Office Workflows nav button is clicked
   document.addEventListener("click", (e) => {
-    if (e.target.closest("#btnFundWorkflow")) {
-      setTimeout(() => window.fmLoadDashboard(), 60);
-    }
+    if (e.target.closest("#btnFundWorkflow")) setTimeout(() => window.fmLoadDashboard(), 60);
   });
 })();
 </script>
