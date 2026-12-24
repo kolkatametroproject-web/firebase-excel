@@ -9502,7 +9502,149 @@ window.printAssetTag = () => {
     win.document.write('<style>body{text-align:center;font-family:sans-serif;padding:20px;} img{max-width:100%;}</style>');
     win.document.write('</head><body>');
     win.document.write(printContent);
-    win.document.write('</body></html>');
+    win.document.write('
+<script>
+/* MRPSP: reliable full restart control for a closed, payment-confirmed fund case. */
+(function () {
+  const ref = path => window.projectAwareRef(path);
+  const get = (...args) => window.fmFirebase.get(...args);
+  const update = (...args) => window.fmFirebase.update(...args);
+  const remove = (...args) => window.fmFirebase.remove(...args);
+
+  window.fmRestartAfterPayment = async function (caseId) {
+    if (!caseId) return alert("Case ID is missing.");
+    let snap;
+    try {
+      snap = await get(ref(`fund_workflows/${caseId}`));
+    } catch (e) {
+      return alert("Could not load case: " + (e.message || e));
+    }
+    if (!snap || !snap.exists()) return alert("Case not found.");
+
+    const c = snap.val() || {};
+    const paid = Number(c.creditedAmount || c.paidAmount || 0);
+    if (!(paid > 0) || !c.txnRef || !c.fundsReceived || !c.financeCreditKey) {
+      return alert("Restart is allowed only after the payment has been confirmed and credited to Project Funds. The existing payment record must remain intact.");
+    }
+    if (c.status !== "CASE CLOSED") {
+      return alert("Only a closed case can be restarted. Current status: " + (c.status || "Unknown"));
+    }
+    const activeUser = (typeof currentUser !== "undefined" ? currentUser : window.currentUser) || {};
+    const activeEmail = String(activeUser.email || "").trim().toLowerCase();
+    const phEmailAllowed = Array.isArray(window.PH_EMAILS) &&
+      window.PH_EMAILS.some(email => String(email).trim().toLowerCase() === activeEmail);
+    const isAuthorisedPH = phEmailAllowed || activeUser.isPH === true ||
+      activeUser.role === "PH" || activeUser.userRole === "PH" ||
+      activeUser.designation === "Project Head";
+    if (!(window.isAdmin || isAuthorisedPH)) {
+      return alert("Only the Project Head or an administrator can restart this case.");
+    }
+
+    const confirmed = confirm(
+      `FULL RESTART: ${caseId}\\n\\n` +
+      `Confirmed payment ₹${paid.toFixed(2)} and UTR ${c.txnRef} will be preserved. ` +
+      `Teacher contribution credits will also be preserved.\\n\\n` +
+      `The previous purchase bill, bill verification, QR scans, QR-linked procurement debit, ` +
+      `downstream signatures, excess-fund decisions, closure state and old workflow audit trail ` +
+      `will be deleted. The case will restart at PURCHASE DOCUMENT PENDING.\\n\\n` +
+      `This action cannot be undone. Continue?`
+    );
+    if (!confirmed) return;
+
+    let sign;
+    try {
+      sign = await window.fmSigned("Authorise full post-payment restart and deletion of the previous purchase/QR/approval workflow");
+    } catch (e) {
+      return alert(e.message || "E-signature cancelled.");
+    }
+
+    try {
+      const uid = window.auth?.currentUser?.uid || window.currentUser?.uid || "";
+      if (!uid) throw new Error("Could not identify the signed-in user. Please sign in again.");
+
+      // Remove only the previous QR-linked procurement debit. Never remove the confirmed
+      // HOD payment credit (financeCreditKey) or any teacher contribution credit.
+      if (c.qrDebitFinanceKey) {
+        await remove(ref(`finance/${c.qrDebitFinanceKey}`));
+      } else {
+        const financeSnap = await get(ref("finance"));
+        const keysToDelete = [];
+        if (financeSnap && financeSnap.forEach) {
+          financeSnap.forEach(child => {
+            const entry = child.val() || {};
+            if (String(entry.caseId || "") === String(caseId) &&
+                entry.source === "OFFICE_FUND_QR_ASSET_DEBIT") {
+              keysToDelete.push(child.key);
+            }
+          });
+        }
+        for (const key of keysToDelete) await remove(ref(`finance/${key}`));
+      }
+
+      // Delete the old process audit, then create a new audit event after reset.
+      await remove(ref(`fund_workflows/${caseId}/audit`));
+
+      const nextRestartCount = Number(c.restartCount || 0) + 1;
+      sign.uid = uid;
+      sign.signatureData = sign.signatureImage || sign.method || "E-SIGNATURE";
+      sign.signatureData = String(sign.signatureData);
+
+      // Update only post-payment workflow fields. Payment fields and teacherContributions
+      // are intentionally omitted, so their existing values remain unchanged.
+      await update(ref(`fund_workflows/${caseId}`), {
+        status: "PURCHASE DOCUMENT PENDING",
+        billProof: null,
+        billType: null,
+        invoiceNo: null,
+        actualBillAmount: null,
+        billSubmittedAt: null,
+        billSubmittedBy: null,
+        billSubmissionSignature: null,
+        billVerified: false,
+        billVerifiedAt: null,
+        billVerifiedBy: null,
+        billVerificationSignature: null,
+        qrVerifiedAssets: null,
+        qrVerifiedAt: null,
+        qrVerifiedBy: null,
+        qrDebitRecorded: false,
+        qrDebitAmount: 0,
+        qrDebitFinanceKey: null,
+        finalPhSignature: null,
+        closedAt: null,
+        closureAuthorisedBy: null,
+        closureAuthorisedUid: null,
+        closureApprovalStatus: null,
+        closureTimestamp: null,
+        excessAmount: 0,
+        excessDisposition: null,
+        excessRefundTxn: null,
+        excessDecisionSignature: null,
+        excessDecisionAt: null,
+        restartArchives: null,
+        restartAt: Date.now(),
+        restartBy: uid,
+        restartedAfterPaymentAt: Date.now(),
+        restartSignature: sign,
+        restartCount: nextRestartCount
+      });
+
+      await window.fmLogAudit(
+        caseId,
+        "FULL POST-PAYMENT RESTART AUTHORISED",
+        `Previous post-payment process records were deleted. Restart ${nextRestartCount} begins at Purchase Document Pending. Confirmed payment ₹${paid.toFixed(2)} / UTR ${c.txnRef} and teacher contribution credits were retained. Signed by ${sign.name || "Authorised signatory"} (${sign.method || "e-signature"}).`
+      );
+
+      alert("Case restarted successfully. The old purchase/QR/approval process has been cleared. The confirmed payment and teacher contribution credits remain. Start again by uploading a fresh purchase bill.");
+      await window.fmOpenCase(caseId);
+    } catch (e) {
+      alert("Case restart failed: " + (e.message || e));
+    }
+  };
+})();
+</script>
+
+</body></html>');
     win.document.close();
     win.focus();
     setTimeout(() => { win.print(); win.close(); }, 500);
@@ -14002,7 +14144,17 @@ window.fmOpenCase = async (caseId) => {
                 <i class="fas fa-file-pdf"></i> DOWNLOAD PDF / PRINT CONSOLIDATED REPORT
             </button>
         </div>`;
-    actionArea.innerHTML = coreActions + reportBtnHtml + deleteBtnHtml;
+    // Restart is available on the closed case itself, beside the existing case actions.
+    // Only PH/Admin sees the control; the handler independently verifies payment and e-signature.
+    const restartBtnHtml = (c.status === "CASE CLOSED" && (isPH || window.isAdmin))
+        ? `<button type="button" data-fm-restart-case="1"
+             onclick="window.fmRestartAfterPayment('${c.caseId}')"
+             class="danger"
+             style="width:100%;margin-top:12px;padding:14px;font-weight:900;background:#7f1d1d;color:#fff;border:0;border-radius:8px;">
+             ↻ RESTART CASE AFTER PAYMENT · DELETE OLD PROCESS · E-SIGN
+           </button>`
+        : "";
+    actionArea.innerHTML = coreActions + reportBtnHtml + restartBtnHtml + deleteBtnHtml;
     window.fmShowView('case');
 }
 window.fmPHItemJudge = async (caseId, itemIndex, judgeStatus) => {
