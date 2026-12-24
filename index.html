@@ -13481,18 +13481,7 @@ window.fmVerifyPurchaseBill = async (caseId, isApproved) => {
     const actionLogText = isApproved ? "Purchase Bill Verified; Asset Tracking QR verification required next" : "Purchase Bill Rejected - Re-upload Required";
 
     try {
-        // Auto-download the bill with CORRECT EXTENSION (PDF/JPG)
-        if (isApproved && window.fmCurrentCase && window.fmCurrentCase.billProof) {
-            const isPdf = window.fmCurrentCase.billType ? window.fmCurrentCase.billType.includes("pdf") : window.fmCurrentCase.billProof.startsWith("data:application/pdf");
-            const ext = isPdf ? "pdf" : "jpg";
-
-            const link = document.createElement('a');
-            link.href = window.fmCurrentCase.billProof;
-            link.download = `Purchase_Bill_${caseId}.${ext}`;
-            document.body.appendChild(link);
-            link.click();
-            document.body.removeChild(link);
-        }
+        // No automatic downloads: evidence remains available through the case viewer.
 
         const updatePayload = {
             status: nextStatus,
@@ -14230,9 +14219,9 @@ window.generateCaseFilePrint = async (caseId) => {
     const box = document.getElementById("printableReportContainer");
     if (!box) return alert("Report container is unavailable.");
     const esc = v => String(v ?? "").replace(/[&<>"']/g, ch => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[ch]));
-    const val = (v, fallback="Not recorded") => (v === undefined || v === null || v === "") ? fallback : esc(v);
+    const val = (v, fallback="Not applicable") => (v === undefined || v === null || v === "") ? fallback : esc(v);
     const money = v => "₹" + Number(v || 0).toLocaleString("en-IN", {minimumFractionDigits:2, maximumFractionDigits:2});
-    const date = v => { if (!v) return "Not recorded"; const d = typeof v === "number" ? new Date(v) : new Date(v); return isNaN(d) ? esc(v) : d.toLocaleString("en-IN"); };
+    const date = v => { if (!v) return "Not applicable"; const d = typeof v === "number" ? new Date(v) : new Date(v); return isNaN(d) ? esc(v) : d.toLocaleString("en-IN"); };
     const asArray = v => Array.isArray(v) ? v : (v && typeof v === "object" ? Object.values(v) : []);
     const items = asArray(c.items);
     let contributions = asArray(c.teacherContributions || c.contributions);
@@ -14245,7 +14234,13 @@ window.generateCaseFilePrint = async (caseId) => {
       contributions = contributions.concat(financeRows.filter(x => !seen.has(String(x.key || ""))).map(x => ({ledgerKey:x.key,teacherName:x.teacherName||x.payerName||x.by||x.name,uid:x.teacherUid||x.uid,amount:x.amount,date:x.date||x.timestamp,mode:x.mode,reference:x.reference||x.utr||x.transactionId,status:x.status,ledgerStatus:x.status})));
     } catch (e) { console.warn("Could not load teacher contribution ledger rows for report", e); }
     const assets = asArray(c.qrVerifiedAssets || c.verifiedAssets);
-    const ledger = asArray(c.ledgerReferences || c.ledgerEntries || c.fundLedger);
+    let ledger = asArray(c.ledgerReferences || c.ledgerEntries || c.fundLedger);
+    let caseFinanceRows = [];
+    try {
+      const fs = await window.fmFirebase.get(window.projectAwareRef("finance"));
+      fs?.forEach?.(child => { const row=child.val()||{}; if(String(row.caseId||"")===String(caseId)) caseFinanceRows.push({key:child.key,...row}); });
+      if(caseFinanceRows.length) ledger = caseFinanceRows;
+    } catch(e) { console.warn("Case finance ledger lookup failed",e); }
     const signatures = [
       ["PH consolidated item review", c.phConsolidatedSignature],
       ["Quotation submission", c.quoteSignature],
@@ -14253,15 +14248,22 @@ window.generateCaseFilePrint = async (caseId) => {
       ["HOD payment record", c.hodPaymentSignature],
       ["PH payment receipt", c.phReceiptSignature],
       ["Bill verification", c.billVerificationSignature],
-      ["Final consolidated PH review", c.finalPhSignature]
+      ["Asset Tracking QR reconciliation", c.qrVerificationSignature],
+      ["Admin case re-open authorization", c.adminReopenSignature],
+      ["Corrective submission", c.reworkSubmissionSignature],
+      ["Final consolidated PH review", c.finalPhSignature],
+      ["Closure authorization", c.closureSignature]
     ].filter(x => x[1]);
     const audits = asArray(c.audit).sort((a,b)=>(Number(a.timestamp)||0)-(Number(b.timestamp)||0));
     const evidence = c.originalEvidenceUrl || c.applicationProof || c.applicationEvidence || c.requestProof || "";
-    const totalReceived = Number(c.paidAmount || (c.fundsReceived ? c.quoteAmount : 0) || 0);
-    const expenditure = Number(c.qrDebitAmount || c.actualBillAmount || 0);
+    const caseCredits = caseFinanceRows.filter(x=>String(x.type||"").toUpperCase()==="CREDIT" && String(x.status||"").toLowerCase()==="approved" && !String(x.source||"").includes("REVERSAL"));
+    const ledgerCreditTotal = caseCredits.reduce((n,x)=>n+Number(x.amount||0),0);
+    const totalReceived = Number(c.creditedAmount || c.paidAmount || ledgerCreditTotal || (c.fundsReceived ? c.quoteAmount : 0) || 0);
+    const qrCalculatedTotal = assets.reduce((n,x)=>n+Number(x.amount || (Number(x.quantity||x.qty||1)*Number(x.unitAmount||x.purchasePrice||0))),0);
+    const expenditure = Number(c.qrDebitAmount || qrCalculatedTotal || c.actualBillAmount || 0);
     const remaining = Number(c.remainingCaseBudget ?? Math.max(0, Number(c.totalAmount || c.quoteAmount || 0) + contributions.reduce((n,x)=>n+Number(x.amount||0),0) - expenditure));
-    const contributionRows = contributions.length ? contributions.map(x=>`<tr><td>${val(x.teacherName||x.name)}</td><td>${val(x.uid||x.teacherUid)}</td><td>${money(x.amount)}</td><td>${val(x.date||x.timestamp)} / ${val(x.mode,"Not recorded")}</td><td>${val(x.reference||x.utr||x.transactionId)}</td><td>${val(x.status)} / ${val(x.ledgerStatus,"Not recorded")}</td></tr>`).join("") : `<tr><td colspan="6">None</td></tr>`;
-    const purchaseSource = items.length ? items : assets;
+    const contributionRows = contributions.length ? contributions.map(x=>`<tr><td>${val(x.teacherName||x.name)}</td><td>${val(x.uid||x.teacherUid)}</td><td>${money(x.amount)}</td><td>${val(x.date||x.timestamp)} / ${val(x.mode,"Not recorded")}</td><td>${val(x.reference||x.utr||x.transactionId)}</td><td>${val(x.status)} / ${val(x.ledgerStatus,"Not recorded")}</td></tr>`).join("") : `<tr><td colspan="6">No verified teacher contributions recorded for this case</td></tr>`;
+    const purchaseSource = assets.length ? assets.map((a,i)=>({...a, name:a.item||a.name||`QR Asset ${i+1}`, qty:a.quantity||1, rate:a.unitAmount, amount:a.amount, tagId:a.tagId, status:a.status|| (c.qrDebitRecorded?"QR matched / debited":"QR verified")})) : items;
     const purchaseRows = purchaseSource.length ? purchaseSource.map((x,i)=>`<tr><td>${val(x.name||x.item||x.description||x.product||`Item ${i+1}`)}</td><td>${val(x.qty||x.quantity,1)}</td><td>${money(x.rate||x.unitPrice||x.unitAmount)}</td><td>${money(x.amount||Number(x.quantity||x.qty||1)*Number(x.unitAmount||x.rate||x.unitPrice||0))}</td><td>${val(x.purchaseDate||x.date||x.verifiedAt)}</td><td>${val(x.invoiceNo||c.invoiceNo)}</td><td>${x.billProof||c.billProof?"Uploaded":"Not uploaded"}</td><td>${val(x.tagId||x.assetTagId)}</td><td>${val(x.status||x.ledgerStatus|| (c.qrDebitRecorded?"QR matched / debited":"Not recorded"))}</td></tr>`).join("") : `<tr><td colspan="9">No purchases</td></tr>`;
     const ledgerRows = ledger.length ? ledger.map(x=>`<tr><td>${val(x.key||x.ledgerKey||x.id)}</td><td>${val(x.type)}</td><td>${money(x.amount)}</td><td>${val(x.caseId||caseId)}</td><td>${val(x.description||x.desc)}</td><td>${val(x.status)}</td></tr>`).join("") : `<tr><td colspan="6">No case-linked ledger transactions</td></tr>`;
     const sigCards = signatures.length ? signatures.map(([stage,s])=>`<div class="sig-card"><b>${esc(stage)}</b><br>${val(s.name)}<br>${val(s.role,"Authorized signatory")}<br>${date(s.timestamp)}<br>${val(s.status,"PASSED")}<br>Approval mode: ${val(s.method||s.mode)}${s.signatureData||s.signatureImage?`<div class="sig-image"><img src="${esc(s.signatureData||s.signatureImage)}" alt="Signature"></div>`:""}<small>UID: ${val(s.uid)}<br>Ref: ${val(s.reference||s.ref||stage)}</small></div>`).join("") : `<div class="empty">No e-signatures recorded</div>`;
@@ -14322,6 +14324,10 @@ window.generateCaseFilePrint = async (caseId) => {
         <table><thead><tr><th>Quotation No.</th><th>Date</th><th>Amount</th><th>File</th></tr></thead><tbody><tr><td>${val(c.quoteNo)}</td><td>${val(c.quoteDate)}</td><td>${money(c.quoteAmount)}</td><td>${c.quoteProof?`<a href="${esc(c.quoteProof)}" target="_blank">Open quotation</a>`:"Not uploaded"}</td></tr></tbody></table>
         <div class="section">Complete Item-wise Purchase Register</div>
         <table><thead><tr><th>Product / Description</th><th>Qty</th><th>Unit price</th><th>Total</th><th>Date</th><th>Invoice</th><th>Bill / Payment proof</th><th>Asset Tag / QR</th><th>Status / Ledger</th></tr></thead><tbody>${purchaseRows}</tbody></table>
+        <div class="section">QR Reconciliation Summary</div>
+        <div class="summary"><div class="metric">Verified QR asset count<b>${assets.length}</b></div><div class="metric">Calculated QR purchase total<b>${money(qrCalculatedTotal)}</b></div><div class="metric">Recorded QR ledger debit<b>${money(c.qrDebitAmount)}</b></div><div class="metric">QR verification reference<b>${val(c.qrDebitFinanceKey)}</b></div></div>
+        <div class="section">Additional / Corrective Submissions</div>
+        <table><thead><tr><th>Description</th><th>Qty</th><th>Amount</th><th>Justification</th><th>Submitted</th><th>Signature</th></tr></thead><tbody>${asArray(c.reworkSubmissions).length?asArray(c.reworkSubmissions).map(x=>`<tr><td>${val(x.description)}</td><td>${val(x.quantity)}</td><td>${money(x.amount)}</td><td>${val(x.justification)}</td><td>${date(x.submittedAt)}</td><td>${val(x.signature?.name)}</td></tr>`).join(""):`<tr><td colspan="6">No additional submissions</td></tr>`}</tbody></table>
         <div class="section">Project Funds Ledger References</div>
         <table><thead><tr><th>Ledger key</th><th>Type</th><th>Amount</th><th>Case ID</th><th>Description</th><th>Status</th></tr></thead><tbody>${ledgerRows}</tbody></table>
         <div class="section">Electronic Signature Register</div><div class="sig-grid">${sigCards}</div>
@@ -22498,5 +22504,226 @@ window.mrpspDownloadPaidReceipt=function(requestKey){
   };
 })();
 </script>
+
+<script>
+/* MRPSP Office Fund integrity patch: no silent closure, QR reconciliation, auditable rework, no auto-download. */
+(function(){
+  const esc = v => String(v ?? "").replace(/[&<>"']/g, ch => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[ch]));
+  const ref = p => window.projectAwareRef(p);
+  const get = (...a) => window.fmFirebase.get(...a);
+  const upd = (...a) => window.fmFirebase.update(...a);
+  const push = (...a) => window.fmFirebase.push(...a);
+  const arr = v => Array.isArray(v) ? v : (v && typeof v==="object" ? Object.values(v) : []);
+  const signed = async purpose => {
+    if(typeof window.fmSigned!=="function") throw new Error("Signature service is unavailable.");
+    return await window.fmSigned(purpose);
+  };
+  const log = async (id,action,comment) => {
+    if(typeof window.fmLogAudit==="function") await window.fmLogAudit(id,action,comment);
+  };
+
+  // The bill is reviewed in-browser. Never trigger an unsolicited file download.
+  window.fmVerifyPurchaseBill = async function(caseId,isApproved){
+    const c=window.fmCurrentCase||{};
+    const comment=(document.getElementById("fmActionComment")?.value||"").trim();
+    if(!c.billProof) return alert("Purchase bill file is missing. Ask the applicant to upload it again.");
+    if(!isApproved&&!comment) return alert("A reason is mandatory when rejecting the bill.");
+    let sig; try{sig=await signed(isApproved?"Officer approval of purchase bill":"Officer rejection of purchase bill");}
+    catch(e){return alert(e.message||"Signature cancelled.");}
+    try{
+      await upd(ref(`fund_workflows/${caseId}`),{
+        status:isApproved?"INVENTORY VERIFICATION PENDING":"PURCHASE DOCUMENT PENDING",
+        billVerified:!!isApproved,
+        billVerificationSignature:sig,
+        billVerificationRemark:comment,
+        billVerifiedAt:isApproved?Date.now():null,
+        ...(isApproved?{}:{billProof:null,billType:null,invoiceNo:null})
+      });
+      await log(caseId,isApproved?"Purchase bill verified; QR matching required":"Purchase bill rejected; re-upload required",comment||`Signed by ${sig.name}`);
+      alert(isApproved?"Bill verified. Continue to Asset Tracking QR matching.":"Bill rejected. Applicant must upload the corrected bill.");
+      await window.fmOpenCase(caseId);
+    }catch(e){alert("Bill review failed: "+e.message);}
+  };
+
+  // Reconcile the complete inventory QR set against actual Asset Tracking records.
+  window.fmAttemptClosure = async function(caseId){
+    const c=window.fmCurrentCase||{};
+    if(!c.fundsReceived || !(Number(c.creditedAmount||c.paidAmount)>0)) return alert("A verified payment receipt is required before QR reconciliation.");
+    if(!c.billVerified || !c.billProof) return alert("An approved purchase bill is required before QR reconciliation.");
+    const selected=[...document.querySelectorAll(".fm-asset-check:checked")];
+    if(!selected.length) return alert("Scan and select at least one Asset Tracking QR tag.");
+    const found=selected.map(cb=>(window.fmScannedAssetsData||[]).find(a=>String(a.barcode)===String(cb.value))).filter(Boolean);
+    if(found.length!==selected.length) return alert("One or more selected QR tags no longer match the loaded Asset Tracking records. Scan again.");
+    if(found.some(a=>Number(a.usageCount||0)>1)) return alert("Cycle-count validation failed for one or more assets.");
+    const verified=found.map(a=>{
+      const qty=Number(a.qty??a.quantity??1), unit=Number(a.purchasePrice??a.unitPrice??a.rate??0);
+      return {tagId:a.barcode,item:a.item||a.productName||a.name||"",quantity:qty,unitAmount:unit,amount:Number((qty*unit).toFixed(2)),inventoryKey:a.key,inventoryPurchaseDate:a.purchaseDate||a.date||null,verifiedAt:Date.now(),status:"QR VERIFIED"};
+    });
+    if(verified.some(a=>!Number.isFinite(a.quantity)||a.quantity<=0||!Number.isFinite(a.unitAmount)||a.unitAmount<=0))
+      return alert("Every QR-linked asset must have a valid quantity and purchase price in Asset Tracking. No zero/blank values can be posted.");
+    const total=Number(verified.reduce((n,a)=>n+a.amount,0).toFixed(2));
+    const paid=Number(c.creditedAmount||c.paidAmount||0);
+    if(total>paid+0.005) return alert(`QR-linked purchase total ₹${total.toFixed(2)} exceeds verified funds ₹${paid.toFixed(2)}. Add a documented additional-fund approval or correct the QR data before proceeding.`);
+    if(!confirm(`Reconcile ${verified.length} QR asset(s)?\n\nQuantity × QR unit price total: ₹${total.toFixed(2)}\nVerified funds: ₹${paid.toFixed(2)}\nUnspent balance: ₹${(paid-total).toFixed(2)}`)) return;
+    try{
+      // Reconciliation can be repeated only after an authorised re-open. Reverse the previous
+      // case debit as a distinct adjustment before posting a corrected debit.
+      if(c.qrDebitRecorded && c.qrDebitFinanceKey){
+        const oldSnap=await get(ref(`finance/${c.qrDebitFinanceKey}`));
+        if(oldSnap.exists() && !c.qrDebitReversed){
+          const old=oldSnap.val()||{};
+          const rev=push(ref("finance"));
+          await upd(rev,{type:"CREDIT",amount:Number(old.amount||c.qrDebitAmount||0),desc:`Reversal of prior QR debit during authorised case rework · ${caseId}`,status:"Approved",mode:"Correction reversal",by:"Office Fund Reconciliation",timestamp:Date.now(),caseId,source:"OFFICE_FUND_QR_DEBIT_REVERSAL",reverses:c.qrDebitFinanceKey});
+          await upd(ref(`fund_workflows/${caseId}`),{qrDebitReversed:true,qrDebitReversalKey:rev.key});
+        }
+      }
+      const debit=push(ref("finance"));
+      await upd(debit,{type:"DEBIT",amount:total,desc:`Verified QR asset purchase · ${caseId} · ${verified.map(a=>a.tagId).join(", ")}`,status:"Approved",mode:"Asset Tracking QR reconciliation",by:"Office Fund QR Verification",timestamp:Date.now(),caseId,source:"OFFICE_FUND_QR_ASSET_DEBIT",assets:verified});
+      const balance=Number((paid-total).toFixed(2));
+      const sig=await signed("Asset Tracking QR batch reconciliation");
+      await upd(ref(`fund_workflows/${caseId}`),{
+        status:"FINAL PH SIGNATURE PENDING",qrVerifiedAssets:verified,qrVerifiedAt:Date.now(),
+        qrDebitRecorded:true,qrDebitAmount:total,qrDebitFinanceKey:debit.key,qrDebitReversed:false,
+        excessAmount:balance,excessDisposition:balance>0?"PENDING_PH_DECISION":"NONE",
+        qrVerificationSignature:sig,qrReconciliationTotal:total,qrReconciliationCount:verified.length
+      });
+      await log(caseId,"Asset Tracking QR batch reconciled",`${verified.length} tags; QR quantity × unit-price total ₹${total.toFixed(2)}; funds ₹${paid.toFixed(2)}; balance ₹${balance.toFixed(2)}; signed by ${sig.name}.`);
+      alert(`QR reconciliation saved. Verified purchase total: ₹${total.toFixed(2)}. Complete the final signed review.`);
+      await window.fmOpenCase(caseId);
+    }catch(e){alert("QR reconciliation failed: "+(e.message||e));}
+  };
+
+  // Final close is blocked unless all mandatory stages and ledger references are real.
+  window.fmFinalSignAndClose = async function(caseId){
+    try{
+      const snap=await get(ref(`fund_workflows/${caseId}`));
+      if(!snap.exists()) throw new Error("Case record not found.");
+      const c=snap.val()||{};
+      const assets=arr(c.qrVerifiedAssets);
+      if(!c.fundsReceived || !(Number(c.creditedAmount||c.paidAmount)>0) || !c.financeCreditKey) throw new Error("Verified payment credit and ledger reference are mandatory.");
+      if(!c.billProof || !c.billVerified || !c.billVerificationSignature) throw new Error("Uploaded and signed-approved purchase bill is mandatory.");
+      if(!assets.length || !c.qrDebitRecorded || !(Number(c.qrDebitAmount)>0) || !c.qrDebitFinanceKey || !c.qrVerificationSignature) throw new Error("Verified QR assets, calculated total and debit ledger reference are mandatory.");
+      if(assets.some(a=>!a.tagId || !(Number(a.quantity)>0) || !(Number(a.unitAmount)>0) || !(Number(a.amount)>0))) throw new Error("At least one QR item has incomplete purchase data.");
+      const sig=await signed("Final consolidated Office Fund case closure authorization");
+      const who=window.auth?.currentUser||{};
+      const closure={
+        status:"CASE CLOSED",finalPhSignature:sig,closedAt:Date.now(),
+        closureTimestamp:Date.now(),closureAuthorisedBy:sig.name||who.displayName||who.email||"Authorized signatory",
+        closureAuthorisedUid:sig.uid||who.uid||"",closureAuthorityRole:sig.role||"Project Head / Authorized Closure Authority",
+        closureApprovalStatus:"SIGNED AND APPROVED",closureSignature:sig,
+        closureLedgerReferences:[c.financeCreditKey,c.qrDebitFinanceKey].filter(Boolean)
+      };
+      await upd(ref(`fund_workflows/${caseId}`),closure);
+      await log(caseId,"Case closed after mandatory financial, bill and QR reconciliation",`Payment credit ₹${Number(c.creditedAmount||c.paidAmount).toFixed(2)}; QR-linked expenditure ₹${Number(c.qrDebitAmount).toFixed(2)}; ${assets.length} QR assets; final signature ${sig.name||"authorized signatory"}.`);
+      alert("Case closure recorded with payment, purchase, QR reconciliation and final signature.");
+      await window.fmOpenCase(caseId);
+    }catch(e){alert("Closure blocked: "+(e.message||e));}
+  };
+
+  // Admin-only rework path for a closed case. The case remains in history and all prior entries
+  // remain auditable; the next QR reconciliation posts an explicit reversal and replacement debit.
+  const previousOpen=window.fmOpenCase;
+  window.fmOpenCase=async function(caseId){
+    await previousOpen.call(this,caseId);
+    const c=window.fmCurrentCase||{}, area=document.getElementById("fmCaseActionArea");
+    if(!area || !c.caseId) return;
+    if(c.status==="CASE CLOSED" && window.isAdmin){
+      const panel=document.createElement("section");
+      panel.style.cssText="margin-top:14px;padding:15px;border:1px solid #f59e0b;background:#fffbeb;border-radius:10px";
+      panel.innerHTML=`<h4 style="margin:0 0 8px;color:#92400e">Admin · Reopen closed case for correction</h4>
+        <p style="font-size:13px">Reopening does not erase the original closure, payment, audit trail or signatures. Enter the reason and sign the rework authorization. The applicant can then upload corrected bill evidence and the QR batch can be reconciled again.</p>
+        <label style="display:block;font-weight:700;margin:8px 0 4px">Mandatory Admin remark / justification</label>
+        <textarea id="fmAdminReopenRemark" rows="3" style="width:100%;padding:9px" placeholder="Explain what must be corrected and why..."></textarea>
+        <button type="button" class="warning" style="width:100%;margin-top:9px" id="fmAdminReopenBtn">AUTHORIZE REWORK & REOPEN</button>`;
+      area.appendChild(panel);
+      panel.querySelector("#fmAdminReopenBtn").onclick=async()=>{
+        const remark=(panel.querySelector("#fmAdminReopenRemark").value||"").trim();
+        if(remark.length<12)return alert("Enter a meaningful admin justification (at least 12 characters).");
+        try{
+          const sig=await signed("Admin authorization to reopen closed Office Fund case");
+          await upd(ref(`fund_workflows/${caseId}`),{status:"REWORK REQUIRED",adminReopenRemark:remark,adminReopenedAt:Date.now(),adminReopenedBy:sig.name,adminReopenSignature:sig,reworkRequested:true,priorClosedAt:c.closedAt||c.closureTimestamp||null});
+          await log(caseId,"Admin reopened previously closed case for correction",`${remark} · Authorized by ${sig.name}; signed.`);
+          alert("Case reopened. Original history is preserved.");
+          await window.fmOpenCase(caseId);
+        }catch(e){alert("Reopen failed: "+e.message);}
+      };
+    }
+    if(c.status==="REWORK REQUIRED" || c.status==="PURCHASE DOCUMENT PENDING"){
+      const panel=document.createElement("section");
+      panel.style.cssText="margin-top:14px;padding:15px;border:1px solid #94a3b8;background:#f8fafc;border-radius:10px";
+      panel.innerHTML=`<h4 style="margin:0 0 8px">Correction submission · supporting bill and justification</h4>
+        <label style="display:block;font-weight:700;margin:7px 0">Additional / corrected purchase description</label><input id="fmReworkDescription" style="width:100%;padding:9px" placeholder="Product / correction description">
+        <label style="display:block;font-weight:700;margin:7px 0">Quantity</label><input id="fmReworkQty" type="number" min="1" step="1" value="1" style="width:100%;padding:9px">
+        <label style="display:block;font-weight:700;margin:7px 0">Additional amount (₹)</label><input id="fmReworkAmount" type="number" min="0.01" step="0.01" style="width:100%;padding:9px" placeholder="Amount supported by bill">
+        <label style="display:block;font-weight:700;margin:7px 0">Extra explanation / justification</label><textarea id="fmReworkJustification" rows="3" style="width:100%;padding:9px" placeholder="Explain why this additional/corrected purchase is required"></textarea>
+        <label style="display:block;font-weight:700;margin:7px 0">Upload corrected / additional bill</label><input id="fmReworkBill" type="file" accept=".pdf,.jpg,.jpeg,.png,.webp">
+        <button type="button" class="success" id="fmReworkSubmit" style="width:100%;margin-top:10px">SUBMIT SIGNED CORRECTION</button>`;
+      area.appendChild(panel);
+      panel.querySelector("#fmReworkSubmit").onclick=async()=>{
+        const description=panel.querySelector("#fmReworkDescription").value.trim(),qty=Number(panel.querySelector("#fmReworkQty").value),amount=Number(panel.querySelector("#fmReworkAmount").value),justification=panel.querySelector("#fmReworkJustification").value.trim(),file=panel.querySelector("#fmReworkBill").files[0];
+        if(!description||!(qty>0)||!(amount>0)||justification.length<10||!file)return alert("Description, valid quantity, amount, justification and bill file are all mandatory.");
+        if(file.size>10*1024*1024)return alert("Bill file must be 10 MB or smaller.");
+        try{
+          const sig=await signed("Applicant submission of corrected purchase evidence and additional justification");
+          const reader=new FileReader();
+          reader.onload=async ev=>{
+            try{
+              const extra={description,quantity:qty,amount:Number(amount.toFixed(2)),justification,billProof:ev.target.result,billType:file.type,submittedAt:Date.now(),signature:sig,submittedBy:window.auth?.currentUser?.uid||""};
+              const extras=arr(c.reworkSubmissions);extras.push(extra);
+              await upd(ref(`fund_workflows/${caseId}`),{reworkSubmissions:extras,reworkEvidence:ev.target.result,reworkBillType:file.type,reworkDescription:description,reworkQuantity:qty,reworkAmount:extra.amount,reworkJustification:justification,reworkSubmittedAt:Date.now(),reworkSubmissionSignature:sig,status:"PENDING BILL VERIFICATION",billVerified:false});
+              await log(caseId,"Corrected / additional purchase evidence submitted",`${description}; qty ${qty}; amount ₹${extra.amount.toFixed(2)}; justification: ${justification}; signed by ${sig.name}.`);
+              alert("Correction and bill submitted for officer verification. No file was auto-downloaded.");
+              await window.fmOpenCase(caseId);
+            }catch(e){alert("Correction submission failed: "+e.message);}
+          };
+          reader.readAsDataURL(file);
+        }catch(e){alert(e.message||"Signature cancelled.");}
+      };
+    }
+  };
+
+  // Keep a simple, explicit status correction route in the case action area.
+  const priorRender=window.fmRenderCaseActions;
+  if(typeof priorRender==="function"&&!window.__mrpspIntegrityActions){
+    window.__mrpspIntegrityActions=true;
+  }
+})();
+</script>
+
+
+<script>
+(function(){
+  const originalReport=window.generateCaseFilePrint;
+  window.generateCaseFilePrint=async function(caseId){
+    try{
+      const snap=await window.fmFirebase.get(window.projectAwareRef(`fund_workflows/${caseId}`));
+      if(!snap.exists()) return alert("Cannot generate report: case record is missing.");
+      const c=snap.val()||{};
+      const assets=Array.isArray(c.qrVerifiedAssets)?c.qrVerifiedAssets:Object.values(c.qrVerifiedAssets||{});
+      const financeSnap=await window.fmFirebase.get(window.projectAwareRef("finance"));
+      const finance=[];
+      financeSnap?.forEach?.(ch=>{const x=ch.val()||{};if(String(x.caseId||"")===String(caseId))finance.push({key:ch.key,...x});});
+      const credit=finance.some(x=>String(x.type||"").toUpperCase()==="CREDIT"&&String(x.status||"").toLowerCase()==="approved"&&Number(x.amount)>0);
+      const debit=finance.some(x=>String(x.type||"").toUpperCase()==="DEBIT"&&String(x.source||"").includes("OFFICE_FUND_QR_ASSET_DEBIT")&&Number(x.amount)>0);
+      const missing=[];
+      if(!c.applicantName&&!c.applicant)missing.push("applicant name");
+      if(!c.vendorName)missing.push("vendor name");
+      if(!c.quoteProof||!(Number(c.quoteAmount)>0))missing.push("approved quotation and amount");
+      if(!c.billProof||!c.billVerified||!c.billVerificationSignature)missing.push("approved purchase bill and officer signature");
+      if(!c.invoiceNo)missing.push("invoice number");
+      if(!(Number(c.creditedAmount||c.paidAmount)>0)&&!credit)missing.push("verified payment amount / Project Funds credit");
+      if(!assets.length||assets.some(a=>!a.tagId||!(Number(a.quantity)>0)||!(Number(a.unitAmount)>0)||!(Number(a.amount)>0)))missing.push("complete QR-linked asset quantities, prices and tag IDs");
+      if(!(Number(c.qrDebitAmount)>0)||!debit||!c.qrVerificationSignature)missing.push("QR-calculated debit and QR verification signature");
+      if(!c.finalPhSignature||!c.closedAt)missing.push("final closure signature and timestamp");
+      if(missing.length){
+        alert("OFFICIAL PDF BLOCKED — this case still has missing mandatory records:\n\n• "+missing.join("\n• ")+"\n\nAdmin must reopen the case, add a signed remark, correct the bill / QR records and complete verification. The system will not generate a misleading report.");
+        return;
+      }
+      return await originalReport.call(this,caseId);
+    }catch(e){alert("Report validation failed: "+(e.message||e));}
+  };
+})();
+</script>
+
 </body>
 </html>
