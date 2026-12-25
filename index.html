@@ -2509,7 +2509,37 @@ img, video, canvas {
           </div>
           <div id="mrpspRefundAdminQueue" style="margin-top:22px"></div>
         </div>
+        <!-- TEACHER CONTRIBUTION & REFUND CLAIM -->
+<div id="mrpspTeacherRefundBox" class="pay-panel" style="border-top:4px solid #1e3a8a; margin-top:16px;">
+  <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
+    <div>
+      <h4 style="margin:0;color:#1e3a8a;"><i class="fas fa-chalkboard-user"></i> Teacher Contribution &amp; Refund Claim</h4>
+      <p class="pay-muted" style="margin:4px 0 0;">Record a teacher contribution; if they claim a refund, it automatically joins the Refund List above for Admin settlement.</p>
+    </div>
+    <button type="button" class="info" onclick="window.mrpspToggleTeacherContribForm()" style="padding:7px 14px;font-size:11px;">
+      + Add Teacher Contribution
+    </button>
+  </div>
 
+  <div id="mrpspTeacherContribForm" class="hidden" style="margin-top:14px;padding:14px;border:1px solid #cbd5e1;border-radius:10px;background:#f8fafc;">
+    <div class="pay-grid">
+      <div><label for="tcName">Teacher Name</label><input id="tcName" placeholder="e.g. Prof. Heerok Banerjee"></div>
+      <div><label for="tcEmail">Teacher Email / UID</label><input id="tcEmail" placeholder="teacher@metro.project"></div>
+      <div><label for="tcAmount">Contribution Amount (₹)</label><input id="tcAmount" type="number" min="1" step="0.01" placeholder="0.00"></div>
+      <div><label for="tcRef">UPI / Bank Ref (Optional)</label><input id="tcRef" placeholder="Last 4 digits or UTR"></div>
+      <div style="grid-column:1/-1;"><label for="tcPurpose">Purpose / Case Ref</label><input id="tcPurpose" placeholder="e.g. Equipment advance / Project fund support"></div>
+    </div>
+    <div style="display:flex;gap:8px;margin-top:10px;flex-wrap:wrap;">
+      <button type="button" class="success" onclick="window.mrpspSaveTeacherContribution(false)">Save Contribution</button>
+      <button type="button" class="warning" onclick="window.mrpspSaveTeacherContribution(true)">Save &amp; Claim Refund</button>
+      <button type="button" class="secondary" onclick="window.mrpspToggleTeacherContribForm(false)">Cancel</button>
+    </div>
+  </div>
+
+  <div id="mrpspTeacherContribList" class="pay-table-wrap" style="margin-top:14px;">
+    <p class="pay-muted" style="padding:12px;">Loading teacher contributions…</p>
+  </div>
+</div>
         <div id="mrpspRefundStudentList" style="margin-top:18px"></div>
       </section>
     </div>
@@ -26837,6 +26867,187 @@ document.addEventListener("click", (e) => { if (e.target.closest("#btnFundWorkfl
       return _origBuild(data);
     };
   }
+})();
+</script>
+  <script>
+(function () {
+  function esc(v) {
+    return String(v ?? '').replace(/[&<>"']/g, s => ({
+      '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'
+    }[s]));
+  }
+
+  function fb() {
+    return window.fmFirebase || null;
+  }
+
+  window.mrpspToggleTeacherContribForm = function (force) {
+    const f = document.getElementById('mrpspTeacherContribForm');
+    if (!f) return;
+    if (typeof force === 'boolean') f.classList.toggle('hidden', !force);
+    else f.classList.toggle('hidden');
+  };
+
+  window.mrpspSaveTeacherContribution = async function (claimNow) {
+    const api = fb();
+    if (!api || typeof window.projectAwareRef !== 'function') {
+      return alert('Firebase bridge is not ready yet.');
+    }
+    const name = (document.getElementById('tcName')?.value || '').trim();
+    const email = (document.getElementById('tcEmail')?.value || '').trim();
+    const amount = Number(document.getElementById('tcAmount')?.value || 0);
+    const refNo = (document.getElementById('tcRef')?.value || '').trim();
+    const purpose = (document.getElementById('tcPurpose')?.value || '').trim();
+
+    if (!name) return alert('Enter Teacher Name.');
+    if (!Number.isFinite(amount) || amount <= 0) return alert('Enter a valid amount greater than 0.');
+
+    const record = {
+      contributorRole: 'TEACHER',
+      teacherName: name,
+      teacherEmail: email,
+      amount: Number(amount.toFixed(2)),
+      refNo,
+      purpose: purpose || 'Teacher Project Contribution',
+      refundClaimed: Boolean(claimNow),
+      refundStatus: claimNow ? 'REFUND_REQUESTED' : 'NONE',
+      refundClaimedAt: claimNow ? Date.now() : null,
+      refundReason: claimNow ? 'Teacher requested refund on contribution' : '',
+      createdAt: Date.now(),
+      createdBy: (window.currentUser && (window.currentUser.email || window.currentUser.name)) || 'Portal User'
+    };
+
+    try {
+      await api.push(window.projectAwareRef('teacher_contributions'), record);
+      ['tcName','tcEmail','tcAmount','tcRef','tcPurpose'].forEach(id => {
+        const el = document.getElementById(id); if (el) el.value = '';
+      });
+      window.mrpspToggleTeacherContribForm(false);
+      alert(claimNow
+        ? 'Teacher contribution saved and added to the Refund List.'
+        : 'Teacher contribution saved.');
+      window.mrpspLoadTeacherContributions();
+    } catch (e) {
+      alert('Could not save contribution: ' + (e?.message || e));
+    }
+  };
+
+  window.mrpspClaimTeacherRefund = async function (key) {
+    const api = fb();
+    if (!api) return;
+    const reason = prompt('Enter refund claim reason / note for Admin:');
+    if (reason === null) return;
+    try {
+      await api.update(window.projectAwareRef(`teacher_contributions/${key}`), {
+        refundClaimed: true,
+        refundStatus: 'REFUND_REQUESTED',
+        refundClaimedAt: Date.now(),
+        refundReason: reason.trim() || 'Teacher claimed refund'
+      });
+      alert('Refund claimed — it is now in the Refund List.');
+      window.mrpspLoadTeacherContributions();
+    } catch (e) {
+      alert('Could not claim refund: ' + (e?.message || e));
+    }
+  };
+
+  window.mrpspMarkTeacherRefundPaid = async function (key) {
+    if (!window.isAdmin) return alert('Administrator access required.');
+    const api = fb();
+    if (!api) return;
+    const utr = prompt('Enter UTR / transaction reference for the completed teacher refund:');
+    if (utr === null) return;
+    try {
+      await api.update(window.projectAwareRef(`teacher_contributions/${key}`), {
+        refundStatus: 'REFUND_COMPLETED',
+        refundUtr: utr.trim() || 'SETTLED',
+        refundCompletedAt: Date.now(),
+        refundCompletedBy: (window.currentUser && window.currentUser.email) || 'Admin'
+      });
+      alert('Teacher refund marked as completed.');
+      window.mrpspLoadTeacherContributions();
+    } catch (e) {
+      alert('Could not update refund: ' + (e?.message || e));
+    }
+  };
+
+  window.mrpspLoadTeacherContributions = async function () {
+    const listWrap = document.getElementById('mrpspTeacherContribList');
+    const refundQueue = document.getElementById('mrpspRefundAdminQueue');
+    const api = fb();
+    if (!listWrap || !api || typeof window.projectAwareRef !== 'function') return;
+
+    try {
+      const snap = await api.get(window.projectAwareRef('teacher_contributions'));
+      const rows = [];
+      if (snap.exists()) {
+        snap.forEach(c => rows.push({ key: c.key, ...c.val() }));
+      }
+      rows.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+
+      // 1. Render Teacher Contributions table
+      listWrap.innerHTML = rows.length
+        ? `<table><thead><tr><th>Teacher</th><th>Purpose</th><th>Amount</th><th>Status</th><th>Action</th></tr></thead><tbody>` +
+          rows.map(r => {
+            const st = r.refundStatus === 'REFUND_COMPLETED' ? 'ok'
+                     : r.refundStatus === 'REFUND_REQUESTED' ? 'warn' : '';
+            const label = r.refundStatus === 'REFUND_COMPLETED' ? 'REFUNDED'
+                        : r.refundStatus === 'REFUND_REQUESTED' ? 'REFUND CLAIMED' : 'CONTRIBUTED';
+            let act = '';
+            if (r.refundStatus === 'NONE') {
+              act = `<button type="button" class="warning" style="padding:6px 10px;font-size:11px;" onclick="window.mrpspClaimTeacherRefund('${r.key}')">Claim Refund</button>`;
+            } else if (r.refundStatus === 'REFUND_REQUESTED' && window.isAdmin) {
+              act = `<button type="button" class="success" style="padding:6px 10px;font-size:11px;" onclick="window.mrpspMarkTeacherRefundPaid('${r.key}')">Mark Paid</button>`;
+            } else {
+              act = `<span class="pay-muted">${esc(r.refundUtr || '-')}</span>`;
+            }
+            return `<tr>
+              <td><b>${esc(r.teacherName)}</b><br><small class="pay-muted">${esc(r.teacherEmail || '')}</small></td>
+              <td>${esc(r.purpose)}<br><small class="pay-muted">${esc(r.refNo || '')}</small></td>
+              <td><b>₹${Number(r.amount || 0).toFixed(2)}</b></td>
+              <td><span class="pay-chip ${st}">${label}</span></td>
+              <td>${act}</td>
+            </tr>`;
+          }).join('') + `</tbody></table>`
+        : '<p class="pay-muted" style="padding:12px;">No teacher contributions recorded yet.</p>';
+
+      // 2. Sync claimed teacher refunds into the existing Refund List (#mrpspRefundAdminQueue)
+      const claimed = rows.filter(r => r.refundClaimed);
+      if (refundQueue) {
+        let box = document.getElementById('mrpspTeacherClaimedRefundRows');
+        if (!box) {
+          box = document.createElement('div');
+          box.id = 'mrpspTeacherClaimedRefundRows';
+          box.style.marginTop = '16px';
+          refundQueue.appendChild(box);
+        }
+        box.innerHTML = claimed.length
+          ? `<div class="pay-panel" style="border-left:4px solid #d97706;">
+              <h4 style="margin:0 0 10px;color:#92400e;"><i class="fas fa-chalkboard-user"></i> Teacher Refund Claims (${claimed.length})</h4>
+              <div class="pay-table-wrap"><table><thead><tr><th>Teacher</th><th>Amount</th><th>Reason</th><th>Status</th><th>Action</th></tr></thead><tbody>` +
+              claimed.map(r => {
+                const isDone = r.refundStatus === 'REFUND_COMPLETED';
+                return `<tr>
+                  <td><b>${esc(r.teacherName)}</b> <span class="pay-chip">TEACHER</span></td>
+                  <td><b>₹${Number(r.amount || 0).toFixed(2)}</b></td>
+                  <td>${esc(r.refundReason || '-')}</td>
+                  <td><span class="pay-chip ${isDone ? 'ok' : 'warn'}">${isDone ? 'COMPLETED' : 'PENDING'}</span></td>
+                  <td>${!isDone && window.isAdmin
+                    ? `<button type="button" class="success" style="padding:6px 10px;font-size:11px;" onclick="window.mrpspMarkTeacherRefundPaid('${r.key}')">Settle Refund</button>`
+                    : esc(r.refundUtr || '-')}</td>
+                </tr>`;
+              }).join('') + `</tbody></table></div></div>`
+          : '';
+      }
+    } catch (e) {
+      listWrap.innerHTML = `<p style="color:#b91c1c;padding:12px;">Could not load teacher contributions: ${esc(e?.message || e)}</p>`;
+    }
+  };
+
+  // Auto-load when clicking the Student Refund sub-tab
+  document.getElementById('btnPaymentRefund')?.addEventListener('click', () => {
+    setTimeout(() => window.mrpspLoadTeacherContributions(), 250);
+  });
 })();
 </script>
 </body>
