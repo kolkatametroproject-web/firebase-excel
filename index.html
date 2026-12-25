@@ -4986,8 +4986,7 @@ window.mrpspCuLoadStudents = async function () {
   });
   sel.innerHTML = opts.join('');
 };
-
-// 9. Auto-Generate Close-Up Statement
+// Auto-generate close-up with explicit Bill No / Payment ID column in #cuPreviewWrap
 window.mrpspCuAutoGenerate = async function () {
   const uid = document.getElementById('cuStudentSelect')?.value;
   if (!uid) return alert('Select a student first.');
@@ -5006,6 +5005,7 @@ window.mrpspCuAutoGenerate = async function () {
     if (v.createdBy !== uid && v.studentUid !== uid) return;
     txns.push({
       id: v.paymentId || c.key,
+      billNo: v.billNo || v.paymentId || c.key,
       date: v.paymentDate || (v.createdAt ? new Date(v.createdAt).toLocaleDateString('en-CA') : '-'),
       purpose: v.purpose || '-',
       mode: 'UPI',
@@ -5023,6 +5023,7 @@ window.mrpspCuAutoGenerate = async function () {
     if (txns.some(t => t.id === (v.paymentId || v.paymentRequestKey))) return;
     txns.push({
       id: c.key,
+      billNo: v.billNo || v.paymentId || c.key,
       date: v.timestamp ? new Date(v.timestamp).toLocaleDateString('en-CA') : '-',
       purpose: v.desc || 'Linked Credit',
       mode: v.mode || '-',
@@ -5058,12 +5059,33 @@ window.mrpspCuAutoGenerate = async function () {
     <div class="pay-stat"><small>Transactions</small><b>${txns.length}</b></div>`;
 
   document.getElementById('cuPreviewTable').innerHTML = txns.length
-    ? `<table><thead><tr><th>Date</th><th>ID</th><th>Purpose</th><th>Mode/Ref</th><th>Status</th><th>Verified By</th><th style="text-align:right">Amount</th></tr></thead><tbody>` +
-      txns.map(t => `<tr><td>${mrpspEscPay(t.date)}</td><td><code>${mrpspEscPay(t.id)}</code></td><td>${mrpspEscPay(t.purpose)}</td><td>${mrpspEscPay(t.mode)} / ${mrpspEscPay(t.ref)}</td><td>${mrpspEscPay(t.status)}</td><td>${mrpspEscPay(t.verifiedBy)}</td><td style="text-align:right"><b>₹${t.amount.toFixed(2)}</b></td></tr>`).join('') +
-      `</tbody></table>`
+    ? `<table>
+        <thead>
+          <tr>
+            <th>Date</th>
+            <th>Bill No / Payment ID</th>
+            <th>Purpose</th>
+            <th>Mode / Ref</th>
+            <th>Status</th>
+            <th>Verified By</th>
+            <th style="text-align:right">Amount</th>
+          </tr>
+        </thead>
+        <tbody>` +
+        txns.map(t => `
+          <tr>
+            <td>${mrpspEscPay(t.date)}</td>
+            <td><code style="font-weight:700;color:#1e3a8a;">${mrpspEscPay(t.billNo)}</code></td>
+            <td>${mrpspEscPay(t.purpose)}</td>
+            <td>${mrpspEscPay(t.mode)} / ${mrpspEscPay(t.ref)}</td>
+            <td>${mrpspEscPay(t.status)}</td>
+            <td>${mrpspEscPay(t.verifiedBy)}</td>
+            <td style="text-align:right"><b>₹${t.amount.toFixed(2)}</b></td>
+          </tr>`).join('') +
+        `</tbody>
+      </table>`
     : `<p class="pay-muted" style="padding:12px;">No payment records found for this student.</p>`;
 };
-
 // 10. Admin Sign & Send to Student
 window.mrpspCuSignAndSend = async function () {
   if (!window.isAdmin) return alert('Admin only.');
@@ -26671,6 +26693,119 @@ document.addEventListener("click", (e) => { if (e.target.closest("#btnFundWorkfl
   }, true);
 
   setInterval(() => { syncAdminBtns(); patchPaymentToggle(); }, 800);
+})();
+</script>
+  <script>
+// === FINAL INLINE PDF VIEWER WITH BILL NO (NO FORCED DOWNLOAD) ===
+(function () {
+  window._cuCurrentPdfUrl = null;
+  window._cuCurrentPdfData = null;
+
+  // Build PDF using jsPDF with explicit Bill No / Payment ID column
+  window.mrpspCuBuildPdfDoc = function (data) {
+    const { jsPDF } = window.jspdf || {};
+    if (!jsPDF) { alert('jsPDF library is not loaded.'); return null; }
+    const doc = new jsPDF({ unit: 'pt', format: 'a4' });
+    let y = 46;
+
+    doc.setFontSize(15);
+    doc.setFont(undefined, 'bold');
+    doc.text('MRPSP — STUDENT PAYMENT CLOSE-UP STATEMENT', 40, y);
+    y += 18;
+
+    doc.setFontSize(9.5);
+    doc.setFont(undefined, 'normal');
+    doc.text(`Student: ${data.studentName || '-'}  |  Email: ${data.studentEmail || '-'}`, 40, y); y += 14;
+    doc.text(`Project: ${data.project || '-'}  |  Status: ${data.status || 'DRAFT'}  |  Generated: ${new Date(data.generatedAt || Date.now()).toLocaleString()}`, 40, y); y += 14;
+    doc.text(`Total Verified: INR ${Number(data.totalVerified || 0).toFixed(2)}  |  Pending: INR ${Number(data.totalPending || 0).toFixed(2)}  |  Transactions: ${data.txnCount || 0}`, 40, y); y += 22;
+
+    // Table Header (Bill No included)
+    doc.setFillColor(15, 23, 42);
+    doc.rect(40, y - 12, 515, 18, 'F');
+    doc.setTextColor(255, 255, 255);
+    doc.setFont(undefined, 'bold');
+    doc.setFontSize(8.5);
+    doc.text('Date', 45, y);
+    doc.text('Bill No / Payment ID', 102, y);
+    doc.text('Purpose', 235, y);
+    doc.text('Ref', 345, y);
+    doc.text('Status', 400, y);
+    doc.text('Amount', 500, y);
+    y += 16;
+    doc.setTextColor(0, 0, 0);
+    doc.setFont(undefined, 'normal');
+
+    (data.txns || []).forEach(t => {
+      if (y > 720) { doc.addPage(); y = 46; }
+      const billNo = String(t.billNo || t.paymentId || t.id || '-');
+      doc.text(String(t.date || '-').slice(0, 10), 45, y);
+      doc.text(billNo.slice(0, 22), 102, y);
+      doc.text(String(t.purpose || '-').slice(0, 20), 235, y);
+      doc.text(String(t.ref || '-').slice(0, 10), 345, y);
+      doc.text(String(t.status || '-').slice(0, 16), 400, y);
+      doc.text(`INR ${Number(t.amount || 0).toFixed(2)}`, 490, y);
+      y += 15;
+    });
+
+    if (data.adminNote) {
+      y += 16;
+      doc.setFont(undefined, 'bold'); doc.text('Admin Remarks:', 40, y); y += 13;
+      doc.setFont(undefined, 'normal'); doc.text(doc.splitTextToSize(data.adminNote, 515), 40, y); y += 22;
+    }
+
+    if (y > 640) { doc.addPage(); y = 46; }
+    y += 16;
+    if (data.adminSignatureDataUrl) {
+      doc.setFont(undefined, 'bold'); doc.text('Admin Signature:', 40, y);
+      doc.addImage(data.adminSignatureDataUrl, 'PNG', 40, y + 6, 150, 44);
+      doc.setFontSize(8.5); doc.setFont(undefined, 'normal');
+      doc.text(`${data.adminSignedBy || 'Admin'} | ${data.adminSignedAt ? new Date(data.adminSignedAt).toLocaleString() : ''}`, 40, y + 60);
+    }
+    if (data.studentAccepted) {
+      doc.setFontSize(9.5); doc.setFont(undefined, 'bold'); doc.text('Student Acceptance:', 310, y);
+      if (data.studentSignatureDataUrl) {
+        doc.addImage(data.studentSignatureDataUrl, 'PNG', 310, y + 6, 150, 44);
+      } else {
+        doc.setDrawColor(5, 150, 105); doc.rect(310, y + 8, 190, 36);
+        doc.setTextColor(5, 150, 105); doc.text('VERIFIED VIA FACE ID', 325, y + 30);
+        doc.setTextColor(0, 0, 0);
+      }
+      doc.setFontSize(8.5); doc.setFont(undefined, 'normal');
+      doc.text(`${data.studentSignedBy || data.studentName || 'Student'} | ${data.respondedAt ? new Date(data.respondedAt).toLocaleString() : ''}`, 310, y + 60);
+    }
+    return doc;
+  };
+
+  // Inline viewer: opens directly inside modal without downloading
+  window.mrpspCuViewPdf = function (data) {
+    if (!data) return alert('No statement data available.');
+    const doc = window.mrpspCuBuildPdfDoc(data);
+    if (!doc) return;
+    if (window._cuCurrentPdfUrl) URL.revokeObjectURL(window._cuCurrentPdfUrl);
+    const blob = doc.output('blob');
+    window._cuCurrentPdfUrl = URL.createObjectURL(blob);
+    window._cuCurrentPdfData = data;
+
+    const modal = document.getElementById('cuPdfPreviewModal');
+    const frame = document.getElementById('cuPdfPreviewFrame');
+    const title = document.getElementById('cuPdfPreviewTitle');
+    if (title) title.textContent = `${data.studentName || 'Student'} — Payment Close-Up Statement`;
+    if (frame) frame.src = window._cuCurrentPdfUrl;
+    if (modal) { modal.style.display = 'flex'; modal.classList.remove('hidden'); }
+  };
+
+  window.mrpspCuClosePdfPreview = function () {
+    document.querySelectorAll('#cuPdfPreviewModal').forEach(el => {
+      el.classList.add('hidden');
+      el.style.display = 'none';
+    });
+    document.querySelectorAll('#cuPdfPreviewFrame').forEach(f => { f.src = ''; });
+    if (window._cuCurrentPdfUrl) {
+      try { URL.revokeObjectURL(window._cuCurrentPdfUrl); } catch (_) {}
+      window._cuCurrentPdfUrl = null;
+    }
+    window._cuCurrentPdfData = null;
+  };
 })();
 </script>
 </body>
