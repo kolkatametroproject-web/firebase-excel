@@ -26584,5 +26584,94 @@ document.addEventListener("click", (e) => { if (e.target.closest("#btnFundWorkfl
   }, true);
 })();
 </script>
+  <script>
+(function () {
+  function mrpspEsc(v) {
+    return String(v ?? '').replace(/[&<>"']/g, s => ({
+      '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'
+    }[s]));
+  }
+
+  // 1. Always keep Admin button synced with Payment Verification button
+  function syncAdminBtns() {
+    const verifyBtn = document.getElementById('btnPaymentVerify');
+    const isAdm = Boolean(window.isAdmin) || (verifyBtn && !verifyBtn.classList.contains('hidden'));
+    ['btnPaymentCloseupAdmin'].forEach(id => {
+      const el = document.getElementById(id);
+      if (el) {
+        el.classList.toggle('hidden', !isAdm);
+        if (isAdm) el.style.display = 'inline-flex';
+      }
+    });
+  }
+
+  // 2. Patch togglePaymentMode ONCE after module finishes loading
+  function patchPaymentToggle() {
+    if (window._mrpspPayPatched) return;
+    const orig = window.togglePaymentMode;
+    if (typeof orig !== 'function') return;
+    window._mrpspPayPatched = true;
+
+    window.togglePaymentMode = function (mode) {
+      const extra = ['history', 'closeupAdmin', 'closeupUser'];
+      const allBtns = {
+        student: 'btnPaymentStudent', studentwise: 'btnPaymentStudentWise',
+        previous: 'btnPaymentPrevious', dues: 'btnPaymentDues',
+        bill: 'btnPaymentBill', breakup: 'btnPaymentBreakup',
+        refund: 'btnPaymentRefund', verify: 'btnPaymentVerify',
+        qr: 'btnPaymentQr', requestall: 'btnPaymentRequestAll',
+        cancelcredits: 'btnPaymentCancelCredits', history: 'btnPaymentHistory',
+        closeupAdmin: 'btnPaymentCloseupAdmin', closeupUser: 'btnPaymentCloseupUser'
+      };
+      syncAdminBtns();
+
+      if (extra.includes(mode)) {
+        if (mode === 'closeupAdmin' && !window.isAdmin) {
+          alert('Administrator access required.');
+          return window.togglePaymentMode('closeupUser');
+        }
+        Object.keys(allBtns).forEach(m => {
+          document.getElementById(`paymentMode-${m}`)?.classList.toggle('hidden', m !== mode);
+          document.getElementById(allBtns[m])?.classList.toggle('active', m === mode);
+        });
+        if (mode === 'history') window.mrpspLoadMyPayments?.();
+        if (mode === 'closeupAdmin') {
+          window.mrpspCuInitSigPad?.('cuAdminSigCanvas');
+          window.mrpspCuLoadStudents?.();
+          window.mrpspCuLoadAdminList?.();
+        }
+        if (mode === 'closeupUser') window.mrpspCuLoadUserList?.();
+        return;
+      }
+
+      extra.forEach(m => {
+        document.getElementById(`paymentMode-${m}`)?.classList.add('hidden');
+        document.getElementById(allBtns[m])?.classList.remove('active');
+      });
+      orig(mode);
+    };
+  }
+
+  // 3. Make sure PDF Preview & Accept modals always close cleanly
+  document.addEventListener('click', function (e) {
+    const btn = e.target.closest('button');
+    if (!btn) return;
+    if (btn.id === 'btnPayment') {
+      setTimeout(() => { syncAdminBtns(); patchPaymentToggle(); }, 150);
+    }
+    if (btn.closest('#cuPdfPreviewModal') && btn.classList.contains('danger')) {
+      e.preventDefault();
+      e.stopPropagation();
+      document.querySelectorAll('#cuPdfPreviewModal').forEach(el => {
+        el.classList.add('hidden');
+        el.style.display = 'none';
+      });
+      document.querySelectorAll('#cuPdfPreviewFrame').forEach(f => { f.src = ''; });
+    }
+  }, true);
+
+  setInterval(() => { syncAdminBtns(); patchPaymentToggle(); }, 800);
+})();
+</script>
 </body>
 </html>
