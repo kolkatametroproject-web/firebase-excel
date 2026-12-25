@@ -26952,24 +26952,74 @@ document.addEventListener("click", (e) => { if (e.target.closest("#btnFundWorkfl
   };
 
   window.mrpspMarkTeacherRefundPaid = async function (key) {
-    if (!window.isAdmin) return alert('Administrator access required.');
-    const api = fb();
-    if (!api) return;
-    const utr = prompt('Enter UTR / transaction reference for the completed teacher refund:');
-    if (utr === null) return;
-    try {
-      await api.update(window.projectAwareRef(`teacher_contributions/${key}`), {
-        refundStatus: 'REFUND_COMPLETED',
-        refundUtr: utr.trim() || 'SETTLED',
-        refundCompletedAt: Date.now(),
-        refundCompletedBy: (window.currentUser && window.currentUser.email) || 'Admin'
-      });
-      alert('Teacher refund marked as completed.');
-      window.mrpspLoadTeacherContributions();
-    } catch (e) {
-      alert('Could not update refund: ' + (e?.message || e));
+  if (!window.isAdmin) return alert('Administrator access required.');
+  const api = fb();
+  if (!api || typeof window.projectAwareRef !== 'function') {
+    return alert('Firebase bridge is not ready yet.');
+  }
+
+  try {
+    const contribRef = window.projectAwareRef(`teacher_contributions/${key}`);
+    const snap = await api.get(contribRef);
+    if (!snap.exists()) return alert('Teacher contribution record not found.');
+
+    const rec = snap.val() || {};
+    if (rec.refundStatus === 'REFUND_COMPLETED' || rec.financeDebitKey) {
+      return alert('This teacher refund has already been settled and debited.');
     }
-  };
+
+    const amount = Number(rec.amount || 0);
+    if (!Number.isFinite(amount) || amount <= 0) {
+      return alert('Invalid refund amount on this record.');
+    }
+
+    const utr = prompt(
+      `Settle Teacher Refund\nTeacher: ${rec.teacherName || 'Teacher'}\nAmount: ₹${amount.toFixed(2)}\n\nEnter UTR / transaction reference:`
+    );
+    if (utr === null) return;
+    if (!utr.trim()) return alert('A UTR or settlement reference is required.');
+
+    const adminBy = (window.currentUser && (window.currentUser.email || window.currentUser.name)) || 'Admin';
+    const now = Date.now();
+
+    // 1. Post approved DEBIT entry to Project Funds ledger
+    const debitRef = await api.push(window.projectAwareRef('finance'), {
+      type: 'DEBIT',
+      amount: Number(amount.toFixed(2)),
+      desc: `Teacher Refund — ${rec.teacherName || 'Teacher'} — ${rec.purpose || 'Contribution Refund'} (UTR: ${utr.trim()})`,
+      mode: 'UPI/Bank',
+      status: 'Approved',
+      by: adminBy,
+      timestamp: now,
+      source: 'TEACHER_REFUND_SETTLEMENT',
+      teacherContributionKey: key,
+      teacherName: rec.teacherName || '',
+      teacherEmail: rec.teacherEmail || '',
+      utr: utr.trim()
+    });
+
+    // 2. Mark teacher refund completed and link the ledger DEBIT key (rollback on failure)
+    try {
+      await api.update(contribRef, {
+        refundStatus: 'REFUND_COMPLETED',
+        refundUtr: utr.trim(),
+        refundCompletedAt: now,
+        refundCompletedBy: adminBy,
+        financeDebitKey: debitRef.key
+      });
+    } catch (updateErr) {
+      try { await api.remove(debitRef); } catch (rbErr) { console.error('Rollback failed:', rbErr); }
+      throw updateErr;
+    }
+
+    alert(`Teacher refund settled (₹${amount.toFixed(2)}) and DEBIT posted to Project Funds.`);
+    window.mrpspLoadTeacherContributions();
+    if (typeof window.loadFinanceData === 'function') window.loadFinanceData();
+  } catch (e) {
+    console.error('Teacher refund settlement failed:', e);
+    alert('Could not settle teacher refund: ' + (e?.message || e));
+  }
+};
 
   window.mrpspLoadTeacherContributions = async function () {
     const listWrap = document.getElementById('mrpspTeacherContribList');
