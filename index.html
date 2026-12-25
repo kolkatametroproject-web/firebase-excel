@@ -2306,15 +2306,13 @@ img, video, canvas {
       <!-- NEW CLOSE-UP BUTTONS -->
       <button type="button" id="btnPaymentCloseupAdmin" class="info hidden" onclick="window.togglePaymentMode('closeupAdmin')"><i class="fas fa-file-signature"></i> Sign &amp; Send Close-Up</button>
       <button type="button" id="btnPaymentCloseupUser" class="success" onclick="window.togglePaymentMode('closeupUser')"><i class="fas fa-check-double"></i> My Close-Up Statements</button>
+      <button type="button" id="btnPaymentHistory" onclick="window.togglePaymentMode('history')">
+  <i class="fas fa-clock-rotate-left"></i> My Payments
+</button>
     </div>
 
     <!-- LIVE KPI SUMMARY STRIP -->
-    <div id="mrpspPayKpiStrip" class="pay-kpi-strip">
-      <div class="pay-kpi-card"><small>Verified Credits</small><strong id="kpiPayVerified">₹0.00</strong></div>
-      <div class="pay-kpi-card amber"><small>Pending Requests</small><strong id="kpiPayPendingCount">0</strong></div>
-      <div class="pay-kpi-card blue"><small>Pending Amount</small><strong id="kpiPayPendingAmt">₹0.00</strong></div>
-      <div class="pay-kpi-card red"><small>Rejected Requests</small><strong id="kpiPayRejectedCount">0</strong></div>
-    </div>
+    
 
     <div id="paymentMode-requestall" class="hidden">
       <div class="pay-panel" style="border-top:4px solid #d97706;">
@@ -2565,6 +2563,42 @@ img, video, canvas {
     </div>
   <!-- IN-APP PDF PREVIEW MODAL (VIEW WITHOUT DOWNLOADING) -->
 <div id="cuPdfPreviewModal" class="modal-overlay hidden" style="z-index: 4900;" onclick="window.mrpspCuClosePdfPreview()">
+  <div class="panel" style="width:min(980px,96vw);height:88vh;display:flex;flex-direction:column;padding:0;overflow:hidden;border-top:5px solid #0f172a;" onclick="event.stopPropagation()">
+    <div style="background:#0f172a;color:#fff;padding:12px 18px;display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
+      <strong id="cuPdfPreviewTitle"><i class="fas fa-file-pdf" style="color:#fbbf24;"></i> Payment Close-Up Statement</strong>
+      <div style="display:flex;gap:8px;">
+        <button type="button" class="success" style="padding:7px 14px;font-size:11px;" onclick="window.mrpspCuDownloadCurrentPreview()">
+          <i class="fas fa-download"></i> Download PDF
+        </button>
+        <button type="button" class="danger" style="padding:7px 14px;font-size:11px;" onclick="window.mrpspCuClosePdfPreview()">
+          Close
+        </button>
+      </div>
+    </div>
+    <iframe id="cuPdfPreviewFrame" style="width:100%;flex:1;border:0;background:#334155;" src=""></iframe>
+  </div>
+</div>
+  <!-- DEDICATED SUB-TAB: MY PAYMENTS & SUMMARY -->
+<div id="paymentMode-history" class="hidden">
+  <div id="mrpspPayKpiStrip" class="pay-kpi-strip">
+    <div class="pay-kpi-card"><small>Verified Credits</small><strong id="kpiPayVerified">₹0.00</strong></div>
+    <div class="pay-kpi-card amber"><small>Pending Requests</small><strong id="kpiPayPendingCount">0</strong></div>
+    <div class="pay-kpi-card blue"><small>Pending Amount</small><strong id="kpiPayPendingAmt">₹0.00</strong></div>
+    <div class="pay-kpi-card red"><small>Rejected Requests</small><strong id="kpiPayRejectedCount">0</strong></div>
+  </div>
+  <div class="pay-panel" style="border-top:4px solid #2563eb;">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
+      <h4 style="margin:0;color:#1e3a8a;"><i class="fas fa-clock-rotate-left"></i> My Submitted Payments</h4>
+      <button type="button" class="secondary" onclick="window.mrpspLoadMyPayments()" style="padding:6px 12px;font-size:11px;">
+        <i class="fas fa-sync"></i> Refresh
+      </button>
+    </div>
+    <div id="mrpspMyPaymentsList" style="margin-top:12px;"><p class="pay-muted">Loading your payment submissions…</p></div>
+  </div>
+</div>
+
+<!-- IN-APP PDF PREVIEW MODAL -->
+<div id="cuPdfPreviewModal" class="modal-overlay hidden" style="z-index:4900;" onclick="window.mrpspCuClosePdfPreview()">
   <div class="panel" style="width:min(980px,96vw);height:88vh;display:flex;flex-direction:column;padding:0;overflow:hidden;border-top:5px solid #0f172a;" onclick="event.stopPropagation()">
     <div style="background:#0f172a;color:#fff;padding:12px 18px;display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
       <strong id="cuPdfPreviewTitle"><i class="fas fa-file-pdf" style="color:#fbbf24;"></i> Payment Close-Up Statement</strong>
@@ -4594,6 +4628,451 @@ img, video, canvas {
 <script src="https://cdn.jsdelivr.net/npm/jsbarcode@3.11.6/dist/JsBarcode.all.min.js"></script>
 
 <script type="module">
+  // =====================================================================
+// COMPLETE PAYMENT SUB-TAB + CLOSE-UP SIGN & SEND + INLINE PDF MODULE
+// =====================================================================
+window._cuDraft = null;
+window._cuCache = {};
+window._cuCurrentPdfUrl = null;
+window._cuCurrentPdfData = null;
+
+function mrpspEscPay(v) {
+  return String(v ?? '').replace(/[&<>"']/g, s => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[s]));
+}
+
+// Force-sync Admin-only button visibility (fixes hidden "Sign & Send Close-Up" tab)
+window.mrpspSyncPaymentAdminButtons = function () {
+  const adminFlag = Boolean(window.isAdmin);
+  ['btnPaymentVerify', 'btnPaymentCancelCredits', 'btnPaymentQr', 'btnPaymentBreakup', 'btnPaymentPrevious', 'btnPaymentRequestAll', 'btnPaymentCloseupAdmin']
+    .forEach(id => {
+      const el = document.getElementById(id);
+      if (el) el.classList.toggle('hidden', !adminFlag);
+    });
+};
+
+// Complete unified togglePaymentMode (replaces partial wrapper)
+const _origMrpspTogglePaymentMode = window.togglePaymentMode;
+window.togglePaymentMode = function (mode) {
+  const extraModes = ['history', 'closeupAdmin', 'closeupUser'];
+  const allModes = ['student','studentwise','previous','dues','bill','breakup','refund','verify','qr','requestall','cancelcredits', ...extraModes];
+  const allBtns = {
+    student: 'btnPaymentStudent',
+    studentwise: 'btnPaymentStudentWise',
+    previous: 'btnPaymentPrevious',
+    dues: 'btnPaymentDues',
+    bill: 'btnPaymentBill',
+    breakup: 'btnPaymentBreakup',
+    refund: 'btnPaymentRefund',
+    verify: 'btnPaymentVerify',
+    qr: 'btnPaymentQr',
+    requestall: 'btnPaymentRequestAll',
+    cancelcredits: 'btnPaymentCancelCredits',
+    history: 'btnPaymentHistory',
+    closeupAdmin: 'btnPaymentCloseupAdmin',
+    closeupUser: 'btnPaymentCloseupUser'
+  };
+
+  window.mrpspSyncPaymentAdminButtons();
+
+  if (extraModes.includes(mode)) {
+    if (mode === 'closeupAdmin' && !window.isAdmin) {
+      alert('Administrator access required.');
+      return window.togglePaymentMode('closeupUser');
+    }
+    allModes.forEach(m => document.getElementById(`paymentMode-${m}`)?.classList.toggle('hidden', m !== mode));
+    Object.entries(allBtns).forEach(([m, id]) => document.getElementById(id)?.classList.toggle('active', m === mode));
+
+    if (mode === 'history') window.mrpspLoadMyPayments();
+    if (mode === 'closeupAdmin') {
+      window.mrpspCuInitSigPad();
+      window.mrpspCuLoadStudents();
+      window.mrpspCuLoadAdminList();
+    }
+    if (mode === 'closeupUser') window.mrpspCuLoadUserList();
+    return;
+  }
+
+  // Hide the 3 extra sub-tabs whenever any original sub-tab is clicked
+  extraModes.forEach(m => {
+    document.getElementById(`paymentMode-${m}`)?.classList.add('hidden');
+    document.getElementById(allBtns[m])?.classList.remove('active');
+  });
+  if (typeof _origMrpspTogglePaymentMode === 'function') _origMrpspTogglePaymentMode(mode);
+};
+
+// Re-sync Admin button visibility whenever payment module initializes
+const _origMrpspInitPaymentFeatures = window.mrpspInitPaymentFeatures;
+window.mrpspInitPaymentFeatures = function () {
+  if (typeof _origMrpspInitPaymentFeatures === 'function') _origMrpspInitPaymentFeatures();
+  window.mrpspSyncPaymentAdminButtons();
+};
+// Run once immediately in case admin is already logged in
+setTimeout(() => window.mrpspSyncPaymentAdminButtons(), 500);
+
+// 1. MY PAYMENTS SUB-TAB LOADER (KPI Strip + Submission List)
+window.mrpspLoadMyPayments = async function () {
+  const wrap = document.getElementById('mrpspMyPaymentsList');
+  if (!wrap || !auth.currentUser) return;
+  try {
+    const snap = await get(ref(db, 'eoffice_requests'));
+    const mine = [];
+    let kVerified = 0, kPendCnt = 0, kPendAmt = 0, kRejCnt = 0;
+
+    if (snap.exists()) snap.forEach(c => {
+      const v = c.val();
+      if (v?.type !== 'PROJECT_PAYMENT_VERIFICATION') return;
+      const amt = Number(v.amount || 0);
+      if (v.status === 'VERIFIED') kVerified += amt;
+      else if (v.status === 'PAYMENT PENDING') { kPendCnt++; kPendAmt += amt; }
+      else if (v.status === 'REJECTED') kRejCnt++;
+
+      if (v.createdBy === auth.currentUser.uid || v.studentUid === auth.currentUser.uid) {
+        mine.push({ key: c.key, ...v });
+      }
+    });
+
+    const setTxt = (id, t) => { const el = document.getElementById(id); if (el) el.textContent = t; };
+    setTxt('kpiPayVerified', `₹${kVerified.toFixed(2)}`);
+    setTxt('kpiPayPendingCount', String(kPendCnt));
+    setTxt('kpiPayPendingAmt', `₹${kPendAmt.toFixed(2)}`);
+    setTxt('kpiPayRejectedCount', String(kRejCnt));
+
+    mine.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+    if (!mine.length) {
+      wrap.innerHTML = '<p class="pay-muted">You have not submitted any payment requests yet.</p>';
+      return;
+    }
+    wrap.innerHTML = mine.map(p => {
+      const cls = p.status === 'VERIFIED' ? 'ok' : p.status === 'REJECTED' ? 'bad' : 'warn';
+      return `<div class="pay-my-list-item">
+        <div>
+          <b>₹${Number(p.amount || 0).toFixed(2)}</b> — ${mrpspEscPay(p.purpose || '-')}
+          <div class="pay-muted">Date: ${mrpspEscPay(p.paymentDate || '-')} | Last 4: <b>${mrpspEscPay(p.transactionLast4 || '----')}</b> | ID: <code>${mrpspEscPay(p.key)}</code></div>
+          ${p.rejectionReason ? `<div style="color:#991b1b;font-size:12px;margin-top:4px;"><b>Reason:</b> ${mrpspEscPay(p.rejectionReason)}</div>` : ''}
+          ${p.proofDataUrl ? `<img class="pay-receipt-thumb" src="${p.proofDataUrl}" alt="Payment proof" onclick="window.open('${p.proofDataUrl}','_blank')">` : ''}
+        </div>
+        <span class="pay-chip ${cls}">${mrpspEscPay(p.status || 'PAYMENT PENDING')}</span>
+      </div>`;
+    }).join('');
+  } catch (e) {
+    wrap.innerHTML = `<p style="color:#b91c1c;">Could not load submissions: ${mrpspEscPay(e?.message || e)}</p>`;
+  }
+};
+
+// 2. ADMIN SIGNATURE PAD
+window.mrpspCuInitSigPad = function () {
+  const c = document.getElementById('cuAdminSigCanvas');
+  if (!c || c._cuBound) return;
+  c._cuBound = true;
+  const ctx = c.getContext('2d');
+  ctx.lineWidth = 2.5;
+  ctx.lineCap = 'round';
+  ctx.strokeStyle = '#0f172a';
+  let drawing = false;
+  const pos = e => {
+    const r = c.getBoundingClientRect();
+    return { x: (e.clientX - r.left) * (c.width / r.width), y: (e.clientY - r.top) * (c.height / r.height) };
+  };
+  c.addEventListener('pointerdown', e => {
+    drawing = true; c._hasInk = true; c.setPointerCapture(e.pointerId);
+    const p = pos(e); ctx.beginPath(); ctx.moveTo(p.x, p.y); e.preventDefault();
+  });
+  c.addEventListener('pointermove', e => {
+    if (!drawing) return;
+    const p = pos(e); ctx.lineTo(p.x, p.y); ctx.stroke(); e.preventDefault();
+  });
+  c.addEventListener('pointerup', () => drawing = false);
+  c.addEventListener('pointercancel', () => drawing = false);
+};
+
+window.mrpspCuClearSig = function () {
+  const c = document.getElementById('cuAdminSigCanvas');
+  if (!c) return;
+  c.getContext('2d').clearRect(0, 0, c.width, c.height);
+  c._hasInk = false;
+};
+
+// 3. LOAD STUDENTS FOR ADMIN CLOSE-UP DROPDOWN
+window.mrpspCuLoadStudents = async function () {
+  const sel = document.getElementById('cuStudentSelect');
+  if (!sel) return;
+  const snap = await get(projectAwareRef('users'));
+  const opts = ['<option value="">-- Select student --</option>'];
+  if (snap.exists()) snap.forEach(c => {
+    const u = c.val() || {};
+    opts.push(`<option value="${c.key}">${mrpspEscPay(u.name || u.email || c.key)} (${mrpspEscPay(u.email || '')})</option>`);
+  });
+  sel.innerHTML = opts.join('');
+};
+
+// 4. AUTO-GENERATE CLOSE-UP STATEMENT
+window.mrpspCuAutoGenerate = async function () {
+  const uid = document.getElementById('cuStudentSelect')?.value;
+  if (!uid) return alert('Select a student first.');
+
+  const [uSnap, reqSnap, finSnap] = await Promise.all([
+    get(projectAwareRef(`users/${uid}`)),
+    get(ref(db, 'eoffice_requests')),
+    get(projectAwareRef('finance'))
+  ]);
+  const user = uSnap.exists() ? uSnap.val() : {};
+  const txns = [];
+
+  if (reqSnap.exists()) reqSnap.forEach(c => {
+    const v = c.val() || {};
+    if (v.type !== 'PROJECT_PAYMENT_VERIFICATION') return;
+    if (v.createdBy !== uid && v.studentUid !== uid) return;
+    txns.push({
+      id: v.paymentId || c.key,
+      date: v.paymentDate || (v.createdAt ? new Date(v.createdAt).toLocaleDateString('en-CA') : '-'),
+      purpose: v.purpose || '-',
+      mode: 'UPI',
+      ref: v.transactionLast4 ? `****${v.transactionLast4}` : '-',
+      amount: Number(v.amount || 0),
+      status: v.status || 'PAYMENT PENDING',
+      verifiedBy: v.verifiedBy || '-',
+      note: v.verificationNote || v.rejectionReason || '-',
+      source: 'PAYMENT_REQUEST'
+    });
+  });
+
+  if (finSnap.exists()) finSnap.forEach(c => {
+    const v = c.val() || {};
+    if (v.type !== 'CREDIT' || v.studentUid !== uid) return;
+    if (txns.some(t => t.id === (v.paymentId || v.paymentRequestKey))) return;
+    txns.push({
+      id: c.key,
+      date: v.timestamp ? new Date(v.timestamp).toLocaleDateString('en-CA') : '-',
+      purpose: v.desc || 'Linked Credit',
+      mode: v.mode || '-',
+      ref: v.transactionLast4 ? `****${v.transactionLast4}` : '-',
+      amount: Number(v.amount || 0),
+      status: String(v.status || 'Approved').toUpperCase(),
+      verifiedBy: v.verifiedBy || v.by || '-',
+      note: v.verificationNote || '-',
+      source: 'FINANCE_LEDGER'
+    });
+  });
+
+  txns.sort((a, b) => String(a.date).localeCompare(String(b.date)));
+  const totalVerified = txns.filter(t => ['VERIFIED', 'APPROVED'].includes(t.status)).reduce((s, t) => s + t.amount, 0);
+  const totalPending  = txns.filter(t => t.status === 'PAYMENT PENDING').reduce((s, t) => s + t.amount, 0);
+
+  window._cuDraft = {
+    studentUid: uid,
+    studentName: user.name || user.email || uid,
+    studentEmail: user.email || '',
+    project: activeProject || 'YELLOW_LINE',
+    generatedAt: Date.now(),
+    totalVerified,
+    totalPending,
+    txnCount: txns.length,
+    txns
+  };
+
+  document.getElementById('cuPreviewWrap')?.classList.remove('hidden');
+  document.getElementById('cuPreviewSummary').innerHTML = `
+    <div class="pay-stat"><small>Student</small><b style="font-size:16px">${mrpspEscPay(window._cuDraft.studentName)}</b></div>
+    <div class="pay-stat"><small>Total Verified</small><b>₹${totalVerified.toFixed(2)}</b></div>
+    <div class="pay-stat"><small>Pending Amount</small><b>₹${totalPending.toFixed(2)}</b></div>
+    <div class="pay-stat"><small>Transactions</small><b>${txns.length}</b></div>`;
+
+  document.getElementById('cuPreviewTable').innerHTML = txns.length
+    ? `<table><thead><tr><th>Date</th><th>ID</th><th>Purpose</th><th>Mode/Ref</th><th>Status</th><th>Verified By</th><th style="text-align:right">Amount</th></tr></thead><tbody>` +
+      txns.map(t => `<tr><td>${mrpspEscPay(t.date)}</td><td><code>${mrpspEscPay(t.id)}</code></td><td>${mrpspEscPay(t.purpose)}</td><td>${mrpspEscPay(t.mode)} / ${mrpspEscPay(t.ref)}</td><td>${mrpspEscPay(t.status)}</td><td>${mrpspEscPay(t.verifiedBy)}</td><td style="text-align:right"><b>₹${t.amount.toFixed(2)}</b></td></tr>`).join('') +
+      `</tbody></table>`
+    : `<p class="pay-muted" style="padding:12px;">No payment records found for this student.</p>`;
+};
+
+// 5. ADMIN SIGN & SEND TO USER
+window.mrpspCuSignAndSend = async function () {
+  if (!window.isAdmin) return alert('Admin only.');
+  if (!window._cuDraft) return alert('Click Auto-Generate Close-Up first.');
+  const canvas = document.getElementById('cuAdminSigCanvas');
+  if (!canvas?._hasInk) return alert('Please draw your signature before sending.');
+
+  const record = {
+    ...window._cuDraft,
+    adminNote: (document.getElementById('cuAdminNote')?.value || '').trim(),
+    adminSignedBy: currentUser?.name || auth.currentUser?.email || 'Admin',
+    adminSignedEmail: auth.currentUser?.email || '',
+    adminSignedAt: Date.now(),
+    adminSignatureDataUrl: canvas.toDataURL('image/png'),
+    status: 'SENT_TO_USER',
+    userResponseNote: '',
+    respondedAt: null
+  };
+
+  await push(projectAwareRef('payment_closeups'), record);
+  alert('✅ Signed close-up sent to the student. They can view the PDF inline, download it if needed, and Accept or Raise a Claim.');
+  window._cuDraft = null;
+  document.getElementById('cuPreviewWrap')?.classList.add('hidden');
+  window.mrpspCuClearSig();
+  window.mrpspCuLoadAdminList();
+};
+
+// 6. ADMIN LIST OF SENT STATEMENTS
+window.mrpspCuLoadAdminList = async function () {
+  const wrap = document.getElementById('cuAdminSentList');
+  if (!wrap || !window.isAdmin) return;
+  const snap = await get(projectAwareRef('payment_closeups'));
+  const rows = [];
+  if (snap.exists()) snap.forEach(c => { rows.push({ key: c.key, ...c.val() }); window._cuCache[c.key] = c.val(); });
+  rows.sort((a, b) => (b.adminSignedAt || 0) - (a.adminSignedAt || 0));
+  if (!rows.length) { wrap.innerHTML = '<p class="pay-muted" style="padding:12px;">No statements sent yet.</p>'; return; }
+  wrap.innerHTML = `<table><thead><tr><th>Student</th><th>Verified</th><th>Sent On</th><th>Status</th><th>Student Note</th><th>PDF</th></tr></thead><tbody>` +
+    rows.map(r => {
+      const cls = r.status === 'ACCEPTED' ? 'ok' : r.status === 'CLAIM_RAISED' ? 'bad' : 'warn';
+      return `<tr>
+        <td><b>${mrpspEscPay(r.studentName)}</b></td>
+        <td>₹${Number(r.totalVerified || 0).toFixed(2)}</td>
+        <td>${r.adminSignedAt ? new Date(r.adminSignedAt).toLocaleString() : '-'}</td>
+        <td><span class="pay-chip ${cls}">${mrpspEscPay(r.status)}</span></td>
+        <td>${mrpspEscPay(r.userResponseNote || '-')}</td>
+        <td style="white-space:nowrap;">
+          <button type="button" class="info" style="padding:5px 10px;font-size:11px;" onclick="window.mrpspCuViewPdf(window._cuCache['${r.key}'])"><i class="fas fa-eye"></i> View</button>
+          <button type="button" class="secondary" style="padding:5px 10px;font-size:11px;" onclick="window.mrpspCuDownloadPdf(window._cuCache['${r.key}'])"><i class="fas fa-download"></i></button>
+        </td>
+      </tr>`;
+    }).join('') + `</tbody></table>`;
+};
+
+// 7. USER LIST (VIEW INLINE, OPTIONAL DOWNLOAD, ACCEPT OR CLAIM)
+window.mrpspCuLoadUserList = async function () {
+  const wrap = document.getElementById('cuUserList');
+  if (!wrap || !auth.currentUser) return;
+  const snap = await get(projectAwareRef('payment_closeups'));
+  const mine = [];
+  if (snap.exists()) snap.forEach(c => {
+    const v = c.val();
+    if (v?.studentUid === auth.currentUser.uid) { mine.push({ key: c.key, ...v }); window._cuCache[c.key] = v; }
+  });
+  mine.sort((a, b) => (b.adminSignedAt || 0) - (a.adminSignedAt || 0));
+  if (!mine.length) { wrap.innerHTML = '<p class="pay-muted">No close-up statements have been sent to you yet.</p>'; return; }
+  wrap.innerHTML = mine.map(r => {
+    const cls = r.status === 'ACCEPTED' ? 'ok' : r.status === 'CLAIM_RAISED' ? 'bad' : 'warn';
+    const actions = r.status === 'SENT_TO_USER'
+      ? `<button type="button" class="success" onclick="window.mrpspCuRespond('${r.key}','ACCEPTED')"><i class="fas fa-check"></i> Accept &amp; Confirm</button>
+         <button type="button" class="danger" onclick="window.mrpspCuRespond('${r.key}','CLAIM_RAISED')"><i class="fas fa-flag"></i> Raise Claim</button>`
+      : '';
+    return `<div style="border:1px solid #cbd5e1;border-radius:12px;padding:14px;margin-bottom:12px;background:#fff;">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+        <b>Close-Up Statement — ₹${Number(r.totalVerified || 0).toFixed(2)} Verified (${r.txnCount || 0} txns)</b>
+        <span class="pay-chip ${cls}">${mrpspEscPay(r.status)}</span>
+      </div>
+      <div class="pay-muted" style="margin:6px 0;">Signed by ${mrpspEscPay(r.adminSignedBy || 'Admin')} on ${r.adminSignedAt ? new Date(r.adminSignedAt).toLocaleString() : '-'}<br>${r.adminNote ? `Note: ${mrpspEscPay(r.adminNote)}` : ''}</div>
+      ${r.userResponseNote ? `<div style="font-size:12px;margin-bottom:8px;"><b>Your Response:</b> ${mrpspEscPay(r.userResponseNote)}</div>` : ''}
+      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        <button type="button" class="info" onclick="window.mrpspCuViewPdf(window._cuCache['${r.key}'])"><i class="fas fa-eye"></i> View PDF</button>
+        <button type="button" class="secondary" onclick="window.mrpspCuDownloadPdf(window._cuCache['${r.key}'])"><i class="fas fa-download"></i> Download PDF</button>
+        ${actions}
+      </div>
+    </div>`;
+  }).join('');
+};
+
+window.mrpspCuRespond = async function (key, decision) {
+  let note = 'Accepted and confirmed by student.';
+  if (decision === 'CLAIM_RAISED') {
+    note = prompt('Describe the missing payment or discrepancy for your claim:');
+    if (!note || !note.trim()) return alert('A reason is required to raise a claim.');
+  }
+  await update(projectAwareRef(`payment_closeups/${key}`), {
+    status: decision,
+    userResponseNote: note.trim(),
+    respondedAt: Date.now()
+  });
+  alert(decision === 'ACCEPTED' ? '✅ Statement accepted!' : '🚩 Claim submitted to Administrator.');
+  window.mrpspCuLoadUserList();
+};
+
+// 8. SHARED PDF BUILDER + INLINE VIEW + OPTIONAL DOWNLOAD
+window.mrpspCuBuildPdfDoc = function (data) {
+  const { jsPDF } = window.jspdf || {};
+  if (!jsPDF) { alert('jsPDF library is not loaded.'); return null; }
+  const doc = new jsPDF({ unit: 'pt', format: 'a4' });
+  let y = 48;
+
+  doc.setFontSize(16); doc.setFont(undefined, 'bold');
+  doc.text('MRPSP — STUDENT PAYMENT CLOSE-UP STATEMENT', 40, y); y += 20;
+  doc.setFontSize(10); doc.setFont(undefined, 'normal');
+  doc.text(`Student: ${data.studentName || '-'}  |  Email: ${data.studentEmail || '-'}`, 40, y); y += 14;
+  doc.text(`Project: ${data.project || '-'}  |  Status: ${data.status || 'DRAFT'}  |  Generated: ${new Date(data.generatedAt || Date.now()).toLocaleString()}`, 40, y); y += 14;
+  doc.text(`Total Verified: INR ${Number(data.totalVerified || 0).toFixed(2)}  |  Pending: INR ${Number(data.totalPending || 0).toFixed(2)}  |  Transactions: ${data.txnCount || 0}`, 40, y); y += 24;
+
+  doc.setFillColor(15, 23, 42); doc.rect(40, y - 12, 515, 18, 'F');
+  doc.setTextColor(255, 255, 255); doc.setFont(undefined, 'bold'); doc.setFontSize(9);
+  doc.text('Date', 46, y); doc.text('Payment ID', 110, y); doc.text('Purpose', 210, y);
+  doc.text('Ref', 330, y); doc.text('Status', 385, y); doc.text('Amount', 500, y);
+  y += 16; doc.setTextColor(0, 0, 0); doc.setFont(undefined, 'normal');
+
+  (data.txns || []).forEach(t => {
+    if (y > 720) { doc.addPage(); y = 48; }
+    doc.text(String(t.date || '-').slice(0, 12), 46, y);
+    doc.text(String(t.id || '-').slice(0, 16), 110, y);
+    doc.text(String(t.purpose || '-').slice(0, 22), 210, y);
+    doc.text(String(t.ref || '-').slice(0, 10), 330, y);
+    doc.text(String(t.status || '-').slice(0, 16), 385, y);
+    doc.text(`INR ${Number(t.amount || 0).toFixed(2)}`, 490, y);
+    y += 15;
+  });
+
+  if (data.adminNote) {
+    y += 16; doc.setFont(undefined, 'bold'); doc.text('Admin Remarks:', 40, y); y += 13;
+    doc.setFont(undefined, 'normal'); doc.text(doc.splitTextToSize(data.adminNote, 515), 40, y); y += 26;
+  }
+
+  if (data.adminSignatureDataUrl) {
+    if (y > 680) { doc.addPage(); y = 48; }
+    y += 14; doc.setFont(undefined, 'bold'); doc.text('Admin Signature:', 40, y); y += 6;
+    doc.addImage(data.adminSignatureDataUrl, 'PNG', 40, y, 160, 48); y += 58;
+    doc.setFontSize(9); doc.setFont(undefined, 'normal');
+    doc.text(`${data.adminSignedBy || 'Admin'}  |  ${data.adminSignedAt ? new Date(data.adminSignedAt).toLocaleString() : ''}`, 40, y);
+  }
+
+  if (data.userResponseNote) {
+    y += 22; doc.setFont(undefined, 'bold'); doc.text(`Student Response (${data.status}):`, 40, y); y += 13;
+    doc.setFont(undefined, 'normal'); doc.text(doc.splitTextToSize(data.userResponseNote, 515), 40, y);
+  }
+  return doc;
+};
+
+window.mrpspCuViewPdf = function (data) {
+  if (!data) return alert('No statement data available.');
+  const doc = window.mrpspCuBuildPdfDoc(data);
+  if (!doc) return;
+  if (window._cuCurrentPdfUrl) URL.revokeObjectURL(window._cuCurrentPdfUrl);
+  window._cuCurrentPdfUrl = URL.createObjectURL(doc.output('blob'));
+  window._cuCurrentPdfData = data;
+  const frame = document.getElementById('cuPdfPreviewFrame');
+  const title = document.getElementById('cuPdfPreviewTitle');
+  if (title) title.innerHTML = `<i class="fas fa-file-pdf" style="color:#fbbf24;"></i> ${mrpspEscPay(data.studentName || 'Student')} — Close-Up Statement`;
+  if (frame) frame.src = window._cuCurrentPdfUrl;
+  document.getElementById('cuPdfPreviewModal')?.classList.remove('hidden');
+};
+
+window.mrpspCuDownloadPdf = function (data) {
+  if (!data) return alert('No statement data available.');
+  const doc = window.mrpspCuBuildPdfDoc(data);
+  if (!doc) return;
+  const safeName = String(data.studentName || 'Student').replace(/[^a-z0-9]/gi, '_');
+  doc.save(`Payment_CloseUp_${safeName}.pdf`);
+};
+
+window.mrpspCuDownloadCurrentPreview = function () {
+  window.mrpspCuDownloadPdf(window._cuCurrentPdfData);
+};
+
+window.mrpspCuClosePdfPreview = function () {
+  const frame = document.getElementById('cuPdfPreviewFrame');
+  if (frame) frame.src = '';
+  document.getElementById('cuPdfPreviewModal')?.classList.add('hidden');
+  if (window._cuCurrentPdfUrl) {
+    URL.revokeObjectURL(window._cuCurrentPdfUrl);
+    window._cuCurrentPdfUrl = null;
+  }
+  window._cuCurrentPdfData = null;
+};
   // === PAYMENT CLOSE-UP: AUTO-GENERATE -> ADMIN SIGN & SEND -> USER ACCEPT / CLAIM + INLINE PDF VIEW ===
 window._cuDraft = null;
 window._cuCache = {};
