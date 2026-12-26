@@ -27319,11 +27319,11 @@ Metro Railway Platform Safety Project (MRPSP)`
     return { ok: false, to, msg: 'window.mrpspSendPaymentEmail is not loaded on this page.' };
   }
 
-  // Auto-expiry checker: marks EXPIRED_MISSED, sends EXPIRED email once to personalEmail1, refreshes lists
-  let _expiryCheckRunning = false;
+ let _expiryCheckRunning = false;
 
   async function checkAndExpireCloseups() {
     if (_expiryCheckRunning) return;
+    if (!window.auth?.currentUser) return; // Prevents Permission denied before login
     const api = window.fmFirebase;
     if (!api || typeof window.projectAwareRef !== 'function') return;
 
@@ -27353,7 +27353,7 @@ Metro Railway Platform Safety Project (MRPSP)`
               expiredAt: v.expiredAt || now
             };
 
-            if (!v.expiryEmailSent) {
+            if (!v.expiryEmailSent && window.isAdmin) {
               const mailRes = await dispatchApprovedEmail(
                 v.studentUid,
                 { ...v, key, ...updates },
@@ -27383,7 +27383,10 @@ Metro Railway Platform Safety Project (MRPSP)`
         window.mrpspCuLoadUserList?.();
       }
     } catch (err) {
-      console.warn('[MRPSP Expiry Check] Error:', err);
+      // Ignore permission errors if Firebase rules restrict non-admin bulk reads
+      if (!String(err?.message || err).includes('Permission denied')) {
+        console.warn('[MRPSP Expiry Check] Error:', err);
+      }
     } finally {
       _expiryCheckRunning = false;
     }
@@ -27540,46 +27543,46 @@ Metro Railway Platform Safety Project (MRPSP)`
 })();
 </script>
   <script>
-// Cancel all previously issued close-up statements (and ignore them in the 28-day gap check)
 window.mrpspCuCancelAllPrevious = async function () {
-  if (!window.isAdmin) return alert('Administrator access required.');
-  if (!confirm('Cancel ALL previously issued unsigned/missed close-up statements for everyone? Signed statements will remain untouched.')) return;
+    if (!window.isAdmin) return alert('Administrator access required.');
+    if (!confirm('Cancel ALL previously issued unsigned/missed close-up statements for everyone? Signed statements will remain untouched.')) return;
 
-  const api = window.fmFirebase;
-  if (!api || typeof window.projectAwareRef !== 'function') {
-    return alert('Firebase bridge is not ready yet.');
-  }
+    const api = window.fmFirebase;
+    if (!api || typeof window.projectAwareRef !== 'function') {
+      return alert('Firebase bridge is not ready yet.');
+    }
 
-  try {
-    const snap = await api.get(window.projectAwareRef('payment_closeups'));
-    if (!snap.exists()) return alert('No close-up statements found.');
+    try {
+      const snap = await api.get(window.projectAwareRef('payment_closeups'));
+      if (!snap.exists()) return alert('No close-up statements found.');
 
-    const updates = {};
-    let count = 0;
-    const now = Date.now();
-    const by = (window.currentUser && (window.currentUser.name || window.currentUser.email)) || 'System Administrator';
+      const updates = {};
+      let count = 0;
+      const now = Date.now();
+      const by = (window.currentUser && (window.currentUser.name || window.currentUser.email)) || 'System Administrator';
 
-    snap.forEach(c => {
-      const v = c.val() || {};
-      const isSigned = Boolean(v.studentAccepted) || v.status === 'CLOSED_BOTH_ACCEPTED';
-      if (!isSigned && v.status !== 'CANCELLED_BY_ADMIN') {
-        updates[`${c.key}/status`] = 'CANCELLED_BY_ADMIN';
-        updates[`${c.key}/cancelledAt`] = now;
-        updates[`${c.key}/cancelledBy`] = by;
-        count++;
-      }
-    });
+      snap.forEach(c => {
+        const v = c.val() || {};
+        const isSigned = Boolean(v.studentAccepted) || v.status === 'CLOSED_BOTH_ACCEPTED';
+        const isAlreadyCancelled = v.status === 'CANCELLED_BY_ADMIN';
+        if (!isSigned && !isAlreadyCancelled) {
+          updates[`${c.key}/status`] = 'CANCELLED_BY_ADMIN';
+          updates[`${c.key}/cancelledAt`] = now;
+          updates[`${c.key}/cancelledBy`] = by;
+          count++;
+        }
+      });
 
-    if (!count) return alert('No open or missed statements to cancel.');
+      if (!count) return alert('No open or missed statements to cancel.');
 
-    await api.update(window.projectAwareRef('payment_closeups'), updates);
-    alert(`✅ Cancelled ${count} previously issued close-up statement(s). You can now issue new close-ups.`);
-    window.mrpspCuLoadAdminList?.();
-    window.mrpspCuLoadUserList?.();
-  } catch (err) {
-    alert('Failed to cancel previous statements: ' + (err?.message || err));
-  }
-};
+      await api.update(window.projectAwareRef('payment_closeups'), updates);
+      alert(`✅ Cancelled ${count} previously issued close-up statement(s). You can now issue new close-ups.`);
+      window.mrpspCuLoadAdminList?.();
+      window.mrpspCuLoadUserList?.();
+    } catch (err) {
+      alert('Failed to cancel previous statements: ' + (err?.message || err));
+    }
+  };
 </script>
 </body>
 </html>
