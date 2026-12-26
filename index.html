@@ -27257,13 +27257,25 @@ document.addEventListener("click", (e) => { if (e.target.closest("#btnFundWorkfl
     }) : '-';
   }
 
+  // Strictly fetch PRIMARY PERSONAL EMAIL (DISPATCH DEFAULT) from System Oversight (users/{uid}/personalEmail1)
+  async function getRegisteredPersonalEmail(studentUid) {
+    const api = window.fmFirebase;
+    if (!api || typeof window.projectAwareRef !== 'function' || !studentUid) return '';
+    const uSnap = await api.get(window.projectAwareRef(`users/${studentUid}`));
+    if (!uSnap.exists()) return '';
+    const u = uSnap.val() || {};
+    return String(u.personalEmail1 || '').trim();
+  }
+
   // Professional, structured email builder for both "SENT" and "EXPIRED" notices
   function buildProfessionalCloseupEmail(record, deadlineTs, type) {
     const deadlineStr = fmtTs(deadlineTs);
     const verifiedAmt = `INR ${Number(record.totalVerified || 0).toFixed(2)}`;
     const pendingAmt = `INR ${Number(record.totalPending || 0).toFixed(2)}`;
     const txnCount = record.txnCount || (Array.isArray(record.txns) ? record.txns.length : 0);
-    const refId = record.key ? `CLU-${String(record.key).slice(-6).toUpperCase()}` : `CLU-${String(record.adminSignedAt || Date.now()).slice(-6)}`;
+    const refId = record.key
+      ? `CLU-${String(record.key).slice(-6).toUpperCase()}`
+      : `CLU-${String(record.adminSignedAt || Date.now()).slice(-6)}`;
 
     if (type === 'EXPIRED') {
       return {
@@ -27332,10 +27344,15 @@ Metro Railway Platform Safety Project (MRPSP)`
     };
   }
 
-  // Send email using existing portal mailer (always targeting personalEmail1 first)
-  async function dispatchCloseupEmail(record, deadlineTs, type) {
-    const to = (record.studentEmail || '').trim();
-    if (!to) return { ok: false, msg: 'No email ID found on student profile.' };
+  // Send email strictly to personalEmail1 from System Oversight (never uses login email)
+  async function dispatchCloseupEmail(studentUid, record, deadlineTs, type) {
+    const to = await getRegisteredPersonalEmail(studentUid);
+    if (!to) {
+      return {
+        ok: false,
+        msg: 'Blocked: No PRIMARY PERSONAL EMAIL (personalEmail1) is set for this student in System Oversight.'
+      };
+    }
 
     const { subject, body } = buildProfessionalCloseupEmail(record, deadlineTs, type);
 
@@ -27352,27 +27369,26 @@ Metro Railway Platform Safety Project (MRPSP)`
           },
           body
         );
-        return { ok: true, msg: `Email sent to ${to}.` };
+        return { ok: true, to, msg: `Email sent to registered personal email: ${to}` };
       } catch (err) {
         console.warn('mrpspSendPaymentEmail error:', err);
-        return { ok: false, msg: `Mailer failed for ${to}: ${err?.message || err}` };
+        return { ok: false, to, msg: `Mailer failed for ${to}: ${err?.message || err}` };
       }
     }
 
-    // Clean mailto fallback if portal mailer is unavailable
     const mailto = `mailto:${encodeURIComponent(to)}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(body)}`;
     window.open(mailto, '_blank', 'noopener');
-    return { ok: true, msg: `Opened email draft for ${to}.` };
+    return { ok: true, to, msg: `Opened email draft for registered personal email: ${to}` };
   }
 
-  // One-click Resend Email button handler for Admin
+  // One-click Resend Email button handler for Admin (reads fresh personalEmail1 live)
   window.mrpspCuResendEmail = async function (key) {
     if (!window.isAdmin) return alert('Administrator access required.');
     const rec = window._cuCache?.[key];
     if (!rec) return alert('Statement not found. Click Refresh and try again.');
     const deadline = rec.signDeadlineAt || (rec.adminSignedAt ? rec.adminSignedAt + DEFAULT_WINDOW_DAYS * DAY_MS : Date.now());
     const type = rec.status === 'EXPIRED_MISSED' ? 'EXPIRED' : 'SENT';
-    const res = await dispatchCloseupEmail({ ...rec, key }, deadline, type);
+    const res = await dispatchCloseupEmail(rec.studentUid, { ...rec, key }, deadline, type);
     alert(res.msg);
   };
 
@@ -27388,7 +27404,7 @@ Metro Railway Platform Safety Project (MRPSP)`
     }
   };
 
-  // Updated Sign & Send: 28-day gap, cumulative merge, keeps student-signed, Admin deadline, professional email
+  // Updated Sign & Send: strict personalEmail1, 28-day gap, cumulative merge, keeps student-signed, Admin deadline
   window.mrpspCuSignAndSend = async function () {
     if (!window.isAdmin) return alert('Admin only.');
     if (!window._cuDraft) return alert('Click Auto-Generate Close-Up first.');
@@ -27411,9 +27427,15 @@ Metro Railway Platform Safety Project (MRPSP)`
     }
 
     try {
-      const uSnap = await api.get(window.projectAwareRef(`users/${studentUid}`));
-      const userObj = uSnap.exists() ? (uSnap.val() || {}) : {};
-      const targetEmail = (userObj.personalEmail1 || userObj.personalEmail2 || window._cuDraft.studentEmail || userObj.email || '').trim();
+      // Strictly fetch personalEmail1 from System Oversight before sending
+      const personalEmail = await getRegisteredPersonalEmail(studentUid);
+      if (!personalEmail) {
+        return alert(
+          'Cannot send close-up statement:\n\n' +
+          'No PRIMARY PERSONAL EMAIL (personalEmail1) is configured for this student in System Oversight.\n' +
+          'Please set it under System Oversight -> Manage User Contact Emails first.'
+        );
+      }
 
       const snap = await api.get(window.projectAwareRef('payment_closeups'));
       let lastSentAt = 0;
@@ -27454,7 +27476,7 @@ Metro Railway Platform Safety Project (MRPSP)`
       const now = Date.now();
       const record = {
         ...window._cuDraft,
-        studentEmail: targetEmail,
+        studentEmail: personalEmail,
         txns: mergedTxns,
         txnCount: mergedTxns.length,
         totalVerified,
@@ -27480,7 +27502,7 @@ Metro Railway Platform Safety Project (MRPSP)`
         await Promise.all(oldUnsignedKeys.map(k => api.remove(window.projectAwareRef(`payment_closeups/${k}`))));
       }
 
-      const mailRes = await dispatchCloseupEmail({ ...record, key: pushed.key }, signDeadlineAt, 'SENT');
+      const mailRes = await dispatchCloseupEmail(studentUid, { ...record, key: pushed.key }, signDeadlineAt, 'SENT');
 
       alert(
         `Signed close-up sent to ${record.studentName}.\n` +
@@ -27496,8 +27518,9 @@ Metro Railway Platform Safety Project (MRPSP)`
     }
   };
 
-  // Expose helper so Admin sent list can trigger resend easily
+  // Expose helpers globally
   window.mrpspCuSendEmailHelper = dispatchCloseupEmail;
+  window.mrpspCuSendToPersonalEmail = dispatchCloseupEmail;
 })();
 </script>
   <script>
