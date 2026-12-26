@@ -27100,5 +27100,248 @@ document.addEventListener("click", (e) => { if (e.target.closest("#btnFundWorkfl
   });
 })();
 </script>
+  <script>
+(function () {
+  const MIN_GAP_DAYS = 28;
+  const SIGN_WINDOW_DAYS = 4;
+  const DAY_MS = 24 * 60 * 60 * 1000;
+
+  function esc(v) {
+    return String(v ?? '').replace(/[&<>"']/g, s => ({
+      '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'
+    }[s]));
+  }
+
+  function formatDateTime(ts) {
+    return ts ? new Date(ts).toLocaleString('en-IN', {
+      day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit'
+    }) : '-';
+  }
+
+  // Send a formal close-up notification email using your existing email helper (or mailto fallback)
+  async function sendCloseupNoticeEmail(record, deadlineTs, type) {
+    const to = record.studentEmail || '';
+    if (!to) return;
+    const deadlineStr = formatDateTime(deadlineTs);
+    const subject = type === 'EXPIRED'
+      ? `MRPSP Payment Close-Up Window Expired — Refund Eligibility Closed`
+      : `Action Required: Sign Your MRPSP Payment Close-Up Statement (4-Day Deadline)`;
+
+    const body = type === 'EXPIRED'
+      ? `Dear ${record.studentName || 'Student'},\n\n` +
+        `This is to inform you that the 4-day signing window for your MRPSP Payment Close-Up Statement ` +
+        `(Total Verified: INR ${Number(record.totalVerified || 0).toFixed(2)}) closed on ${deadlineStr} without your signature or verification.\n\n` +
+        `As per project closing policy, because the deadline was missed, you are no longer eligible to claim a refund for this closing cycle.\n\n` +
+        `If you believe this is an error, please contact the Project Head / Administrator immediately.\n\n` +
+        `Regards,\nMRPSP Administration`
+      : `Dear ${record.studentName || 'Student'},\n\n` +
+        `Your official MRPSP Payment Close-Up Statement (Total Verified: INR ${Number(record.totalVerified || 0).toFixed(2)}, ` +
+        `${record.txnCount || 0} transaction(s)) has been verified and signed by the Administrator.\n\n` +
+        `Please log in to the MRPSP Portal → Member Payment → My Close-Up Statements to review the PDF and complete your acceptance ` +
+        `using either your digital signature or Face Verification.\n\n` +
+        `IMPORTANT DEADLINE: ${deadlineStr} (4 days from issue).\n` +
+        `Please note that if you fail to sign or raise a claim within this 4-day window, the signing option will be locked and ` +
+        `you will NOT be eligible for a refund for this closing cycle.\n\n` +
+        `Regards,\nMRPSP Administration`;
+
+    try {
+      if (typeof window.mrpspSendPaymentEmail === 'function') {
+        await window.mrpspSendPaymentEmail(
+          to,
+          record.studentName || 'Student',
+          type === 'EXPIRED' ? 'CLOSE-UP EXPIRED (NO REFUND)' : 'CLOSE-UP SIGNING REQUIRED',
+          { amount: record.totalVerified, purpose: subject, paymentDate: new Date().toLocaleDateString('en-CA') },
+          body
+        );
+        return true;
+      }
+    } catch (e) {
+      console.warn('mrpspSendPaymentEmail failed, falling back to mailto:', e);
+    }
+
+    // Fallback: open pre-filled mail draft so Admin can send in one click
+    const mailto = `mailto:${encodeURIComponent(to)}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(body)}`;
+    const a = document.createElement('a');
+    a.href = mailto;
+    a.target = '_blank';
+    a.rel = 'noopener';
+    a.click();
+    return false;
+  }
+
+  // 1. Override Admin Sign & Send with 28-day minimum gap + 4-day deadline + email
+  const _origSignAndSend = window.mrpspCuSignAndSend;
+  window.mrpspCuSignAndSend = async function () {
+    if (!window.isAdmin) return alert('Admin only.');
+    if (!window._cuDraft) return alert('Click Auto-Generate Close-Up first.');
+    const canvas = document.getElementById('cuAdminSigCanvas');
+    if (!canvas?._hasInk) return alert('Please draw your signature before sending.');
+
+    const api = window.fmFirebase;
+    if (!api || typeof window.projectAwareRef !== 'function') {
+      return _origSignAndSend?.();
+    }
+
+    const studentUid = window._cuDraft.studentUid;
+    try {
+      const snap = await api.get(window.projectAwareRef('payment_closeups'));
+      let lastSentAt = 0;
+      if (snap.exists()) {
+        snap.forEach(c => {
+          const v = c.val() || {};
+          if (v.studentUid === studentUid && (v.adminSignedAt || 0) > lastSentAt) {
+            lastSentAt = v.adminSignedAt;
+          }
+        });
+      }
+
+      if (lastSentAt > 0) {
+        const daysSince = (Date.now() - lastSentAt) / DAY_MS;
+        if (daysSince < MIN_GAP_DAYS) {
+          const nextDate = new Date(lastSentAt + MIN_GAP_DAYS * DAY_MS).toLocaleDateString('en-IN', {
+            day: '2-digit', month: 'short', year: 'numeric'
+          });
+          return alert(
+            `28-Day Closing Interval Rule:\n\n` +
+            `A close-up statement was already sent to this student on ${new Date(lastSentAt).toLocaleDateString('en-IN')}.\n` +
+            `Minimum gap is ${MIN_GAP_DAYS} days. Next eligible date: ${nextDate}.`
+          );
+        }
+      }
+
+      const now = Date.now();
+      const signDeadlineAt = now + SIGN_WINDOW_DAYS * DAY_MS;
+      const record = {
+        ...window._cuDraft,
+        adminNote: (document.getElementById('cuAdminNote')?.value || '').trim(),
+        adminSignedBy: (window.currentUser && (window.currentUser.name || window.currentUser.email)) || 'Admin',
+        adminSignedEmail: (window.currentUser && window.currentUser.email) || '',
+        adminSignedAt: now,
+        signDeadlineAt,
+        adminSignatureDataUrl: canvas.toDataURL('image/png'),
+        adminAccepted: true,
+        studentAccepted: false,
+        refundForfeited: false,
+        status: 'SENT_TO_USER',
+        userResponseNote: '',
+        respondedAt: null,
+        expiryEmailSent: false
+      };
+
+      await api.push(window.projectAwareRef('payment_closeups'), record);
+      await sendCloseupNoticeEmail(record, signDeadlineAt, 'SENT');
+
+      alert(
+        `Signed close-up sent to ${record.studentName}.\n` +
+        `4-day signing deadline: ${formatDateTime(signDeadlineAt)}.\n` +
+        `Notification email triggered.`
+      );
+      window._cuDraft = null;
+      document.getElementById('cuPreviewWrap')?.classList.add('hidden');
+      window.mrpspCuClearSig?.();
+      window.mrpspCuLoadAdminList?.();
+    } catch (err) {
+      alert('Could not send close-up: ' + (err?.message || err));
+    }
+  };
+
+  // 2. Override User List to enforce the 4-day lock + auto-mark EXPIRED_MISSED + email on expiry
+  window.mrpspCuLoadUserList = async function () {
+    const wrap = document.getElementById('cuUserList');
+    const api = window.fmFirebase;
+    if (!wrap || !window.auth?.currentUser || !api) return;
+
+    const snap = await api.get(window.projectAwareRef('payment_closeups'));
+    const mine = [];
+    const now = Date.now();
+
+    if (snap.exists()) {
+      const updates = [];
+      snap.forEach(c => {
+        const v = c.val() || {};
+        if (v.studentUid !== window.auth.currentUser.uid) return;
+
+        const deadline = v.signDeadlineAt || (v.adminSignedAt ? v.adminSignedAt + SIGN_WINDOW_DAYS * DAY_MS : 0);
+        if (v.status === 'SENT_TO_USER' && deadline && now > deadline) {
+          v.status = 'EXPIRED_MISSED';
+          v.refundForfeited = true;
+          updates.push(
+            api.update(window.projectAwareRef(`payment_closeups/${c.key}`), {
+              status: 'EXPIRED_MISSED',
+              refundForfeited: true,
+              userResponseNote: '4-day signing window missed. Refund eligibility closed for this cycle.'
+            }).then(() => {
+              if (!v.expiryEmailSent) {
+                sendCloseupNoticeEmail(v, deadline, 'EXPIRED');
+                return api.update(window.projectAwareRef(`payment_closeups/${c.key}`), { expiryEmailSent: true });
+              }
+            })
+          );
+        }
+
+        mine.push({ key: c.key, ...v, _deadline: deadline });
+        window._cuCache[c.key] = v;
+      });
+      if (updates.length) await Promise.allSettled(updates);
+    }
+
+    mine.sort((a, b) => (b.adminSignedAt || 0) - (a.adminSignedAt || 0));
+    if (!mine.length) {
+      wrap.innerHTML = '<p class="pay-muted">No close-up statements have been sent to you yet.</p>';
+      return;
+    }
+
+    wrap.innerHTML = mine.map(r => {
+      const isExpired = r.status === 'EXPIRED_MISSED';
+      const cls = r.status === 'CLOSED_BOTH_ACCEPTED' ? 'ok'
+                : (r.status === 'CLAIM_RAISED' || isExpired) ? 'bad' : 'warn';
+
+      const remainingHours = r._deadline ? Math.max(0, Math.ceil((r._deadline - now) / (60 * 60 * 1000))) : 0;
+      const deadlineBadge = r.status === 'SENT_TO_USER'
+        ? `<div style="font-size:12px;color:#92400e;background:#fef3c7;border:1px solid #fcd34d;border-radius:8px;padding:7px 10px;margin:8px 0;">
+             <b>Deadline:</b> ${formatDateTime(r._deadline)} (${remainingHours}h left) — Missing this deadline will forfeit your refund for this cycle.
+           </div>`
+        : isExpired
+        ? `<div style="font-size:12px;color:#991b1b;background:#fee2e2;border:1px solid #fca5a5;border-radius:8px;padding:7px 10px;margin:8px 0;">
+             <b>Signing window expired on ${formatDateTime(r._deadline)}.</b> You can no longer sign, and refund eligibility for this cycle is closed.
+           </div>`
+        : '';
+
+      const actions = r.status === 'SENT_TO_USER' && !isExpired
+        ? `<button type="button" class="success" onclick="window.mrpspCuOpenAcceptModal('${r.key}')"><i class="fas fa-pen-nib"></i> Sign / Face Verify &amp; Accept</button>
+           <button type="button" class="danger" onclick="window.mrpspCuRaiseClaim('${r.key}')"><i class="fas fa-flag"></i> Raise Claim</button>`
+        : '';
+
+      return `<div style="border:1px solid #cbd5e1;border-radius:12px;padding:14px;margin-bottom:12px;background:#fff;">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+          <b>Close-Up Statement — ₹${Number(r.totalVerified || 0).toFixed(2)} Verified (${r.txnCount || 0} txns)</b>
+          <span class="pay-chip ${cls}">${esc(r.status)}</span>
+        </div>
+        <div class="pay-muted" style="margin:6px 0;">
+          Signed by ${esc(r.adminSignedBy || 'Admin')} on ${formatDateTime(r.adminSignedAt)}
+          ${r.adminNote ? `<br>Note: ${esc(r.adminNote)}` : ''}
+        </div>
+        ${deadlineBadge}
+        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px;">
+          <button type="button" class="info" onclick="window.mrpspCuViewPdf(window._cuCache['${r.key}'])"><i class="fas fa-eye"></i> View PDF</button>
+          <button type="button" class="secondary" onclick="window.mrpspCuDownloadPdf(window._cuCache['${r.key}'])"><i class="fas fa-download"></i> Download PDF</button>
+          ${actions}
+        </div>
+      </div>`;
+    }).join('');
+  };
+
+  // 3. Guard Student Accept Modal against opening an expired statement
+  const _origOpenAccept = window.mrpspCuOpenAcceptModal;
+  window.mrpspCuOpenAcceptModal = function (key) {
+    const rec = window._cuCache[key];
+    const deadline = rec?.signDeadlineAt || (rec?.adminSignedAt ? rec.adminSignedAt + SIGN_WINDOW_DAYS * DAY_MS : 0);
+    if (rec && (rec.status === 'EXPIRED_MISSED' || (deadline && Date.now() > deadline))) {
+      return alert('The 4-day signing window has expired. You can no longer sign or claim a refund for this cycle.');
+    }
+    if (typeof _origOpenAccept === 'function') _origOpenAccept(key);
+  };
+})();
+</script>
 </body>
 </html>
