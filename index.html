@@ -2576,6 +2576,12 @@ img, video, canvas {
           </div>
         </div>
         <h4 style="margin-top:24px;">Sent Close-Up Statements &amp; Responses</h4>
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-top:24px;">
+  <h4 style="margin:0;">Sent Close-Up Statements &amp; Responses</h4>
+  <button type="button" class="danger" style="padding:7px 14px;font-size:11px;" onclick="window.mrpspCuCancelAllPrevious()">
+    <i class="fas fa-ban"></i> Cancel All Previous Issued
+  </button>
+</div>
         <div id="cuAdminSentList" class="pay-table-wrap"><p class="pay-muted" style="padding:12px;">No statements sent yet.</p></div>
       </div>
     </div>
@@ -5123,23 +5129,154 @@ window.mrpspCuSignAndSend = async function () {
   const canvas = document.getElementById('cuAdminSigCanvas');
   if (!canvas?._hasInk) return alert('Please draw your signature before sending.');
 
-  const record = {
-    ...window._cuDraft,
-    adminNote: (document.getElementById('cuAdminNote')?.value || '').trim(),
-    adminSignedBy: currentUser?.name || auth.currentUser?.email || 'Admin',
-    adminSignedEmail: auth.currentUser?.email || '',
-    adminSignedAt: Date.now(),
-    adminSignatureDataUrl: canvas.toDataURL('image/png'),
-    adminAccepted: true,
-    studentAccepted: false,
-    status: 'SENT_TO_USER',
-    userResponseNote: '',
-    respondedAt: null
-  };
+  const MIN_GAP_DAYS = 28;
+  const SIGN_WINDOW_DAYS = 4;
+  const DAY_MS = 24 * 60 * 60 * 1000;
+  const studentUid = window._cuDraft.studentUid;
 
   try {
+    const snap = await get(projectAwareRef('payment_closeups'));
+    let lastSentAt = 0;
+    const previousTxns = [];
+    const oldUnsignedKeys = [];
+
+    if (snap.exists()) {
+      snap.forEach(c => {
+        const v = c.val() || {};
+        if (v.studentUid !== studentUid) return;
+
+        // Collect all previous transactions so the new close-up contains everything cumulative
+        if (Array.isArray(v.txns)) {
+          previousTxns.push(...v.txns);
+        }
+
+        const isSignedByStudent = Boolean(v.studentAccepted) || v.status === 'CLOSED_BOTH_ACCEPTED';
+
+        // Track last sent date for the 28-day gap check (ignore cancelled)
+        if (v.status !== 'CANCELLED_BY_ADMIN' && (v.adminSignedAt || 0) > lastSentAt) {
+          lastSentAt = v.adminSignedAt;
+        }
+
+        // Only mark UNSIGNED statements for deletion (NEVER delete student-signed ones)
+        if (!isSignedByStudent) {
+          oldUnsignedKeys.push(c.key);
+        }
+      });
+    }
+
+    // 1. Check 28-day minimum interval
+    if (lastSentAt > 0) {
+      const daysSince = (Date.now() - lastSentAt) / DAY_MS;
+      if (daysSince < MIN_GAP_DAYS) {
+        const nextDate = new Date(lastSentAt + MIN_GAP_DAYS * DAY_MS).toLocaleDateString('en-IN', {
+          day: '2-digit', month: 'short', year: 'numeric'
+        });
+        return alert(
+          `28-Day Closing Interval Rule:\n\n` +
+          `A close-up statement was already sent to this student on ${new Date(lastSentAt).toLocaleDateString('en-IN')}.\n` +
+          `Minimum gap is ${MIN_GAP_DAYS} days. Next eligible date: ${nextDate}.`
+        );
+      }
+    }
+
+    // 2. Merge previous transactions with new draft (deduplicated by billNo / id)
+    const txnMap = new Map();
+    previousTxns.forEach(t => {
+      const k = String(t.billNo || t.paymentId || t.id || `${t.date}-${t.amount}-${t.purpose}`);
+      txnMap.set(k, t);
+    });
+    (window._cuDraft.txns || []).forEach(t => {
+      const k = String(t.billNo || t.paymentId || t.id || `${t.date}-${t.amount}-${t.purpose}`);
+      txnMap.set(k, t);
+    });
+
+    const mergedTxns = Array.from(txnMap.values())
+      .sort((a, b) => String(a.date || '').localeCompare(String(b.date || '')));
+    const totalVerified = mergedTxns
+      .filter(t => ['VERIFIED', 'APPROVED'].includes(String(t.status || '').toUpperCase()))
+      .reduce((s, t) => s + Number(t.amount || 0), 0);
+    const totalPending = mergedTxns
+      .filter(t => String(t.status || '').toUpperCase() === 'PAYMENT PENDING')
+      .reduce((s, t) => s + Number(t.amount || 0), 0);
+
+    // 3. Build and save the new cumulative close-up
+    const now = Date.now();
+    const signDeadlineAt = now + SIGN_WINDOW_DAYS * DAY_MS;
+    const deadlineStr = new Date(signDeadlineAt).toLocaleString('en-IN', {
+      day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit'
+    });
+
+    const record = {
+      ...window._cuDraft,
+      txns: mergedTxns,
+      txnCount: mergedTxns.length,
+      totalVerified,
+      totalPending,
+      adminNote: (document.getElementById('cuAdminNote')?.value || '').trim(),
+      adminSignedBy: currentUser?.name || auth.currentUser?.email || 'Admin',
+      adminSignedEmail: auth.currentUser?.email || '',
+      adminSignedAt: now,
+      signDeadlineAt,
+      adminSignatureDataUrl: canvas.toDataURL('image/png'),
+      adminAccepted: true,
+      studentAccepted: false,
+      refundForfeited: false,
+      expiryEmailSent: false,
+      status: 'SENT_TO_USER',
+      userResponseNote: '',
+      respondedAt: null
+    };
+
     await push(projectAwareRef('payment_closeups'), record);
-    alert('✅ Signed close-up sent to the student. They can view the PDF inline, download if needed, and Accept via Signature/Face Verification or Raise a Claim.');
+
+    // 4. Delete ONLY previous UNSIGNED close-ups for this student (student-signed records stay safe)
+    if (oldUnsignedKeys.length) {
+      await Promise.all(
+        oldUnsignedKeys.map(k => remove(projectAwareRef(`payment_closeups/${k}`)))
+      );
+    }
+
+    // 5. Send formal email notice (with mailto fallback)
+    const to = record.studentEmail || '';
+    if (to) {
+      const subject = 'Action Required: Sign Your MRPSP Payment Close-Up Statement (4-Day Deadline)';
+      const body =
+        `Dear ${record.studentName || 'Student'},\n\n` +
+        `Your official cumulative MRPSP Payment Close-Up Statement (Total Verified: INR ${totalVerified.toFixed(2)}, ` +
+        `${mergedTxns.length} transaction(s)) has been verified and signed by the Administrator.\n\n` +
+        `Please log in to the MRPSP Portal -> Member Payment -> My Close-Up Statements to view the PDF and complete your acceptance ` +
+        `using either your digital signature or Face Verification.\n\n` +
+        `IMPORTANT DEADLINE: ${deadlineStr} (4 days from issue).\n` +
+        `If you fail to sign or raise a claim within this 4-day window, the signing option will be locked and ` +
+        `you will NOT be eligible for a refund for this closing cycle.\n\n` +
+        `Regards,\nMRPSP Administration`;
+
+      try {
+        if (typeof window.mrpspSendPaymentEmail === 'function') {
+          await window.mrpspSendPaymentEmail(
+            to,
+            record.studentName || 'Student',
+            'CLOSE-UP SIGNING REQUIRED',
+            { amount: totalVerified, purpose: subject, paymentDate: new Date().toLocaleDateString('en-CA') },
+            body
+          );
+        } else {
+          const a = document.createElement('a');
+          a.href = `mailto:${encodeURIComponent(to)}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(body)}`;
+          a.target = '_blank';
+          a.rel = 'noopener';
+          a.click();
+        }
+      } catch (mailErr) {
+        console.warn('Email notification failed:', mailErr);
+      }
+    }
+
+    alert(
+      `✅ New cumulative close-up sent (${mergedTxns.length} txns).\n` +
+      `Removed ${oldUnsignedKeys.length} old unsigned close-up(s). All student-signed close-ups were kept safe.\n` +
+      `4-day signing deadline: ${deadlineStr}.`
+    );
     window._cuDraft = null;
     document.getElementById('cuPreviewWrap')?.classList.add('hidden');
     window.mrpspCuClearSig();
@@ -5148,7 +5285,6 @@ window.mrpspCuSignAndSend = async function () {
     alert('Could not send close-up: ' + (err?.message || err));
   }
 };
-
 // 11. Admin Sent List (Inline View PDF + Optional Download)
 window.mrpspCuLoadAdminList = async function () {
   const wrap = document.getElementById('cuAdminSentList');
@@ -27342,6 +27478,60 @@ document.addEventListener("click", (e) => { if (e.target.closest("#btnFundWorkfl
     if (typeof _origOpenAccept === 'function') _origOpenAccept(key);
   };
 })();
+</script>
+  <script>
+// Cancel all previously issued close-up statements (and ignore them in the 28-day gap check)
+window.mrpspCuCancelAllPrevious = async function () {
+  if (!window.isAdmin) return alert('Administrator access required.');
+  const api = window.fmFirebase;
+  if (!api || typeof window.projectAwareRef !== 'function') {
+    return alert('Firebase bridge is not ready yet.');
+  }
+
+  const reason = prompt(
+    'This will CANCEL all previously issued (unclosed) Payment Close-Up statements.\n' +
+    'Students will no longer be able to sign them.\n\n' +
+    'Enter mandatory cancellation reason:',
+    'Cancelled by Admin — fresh statement cycle will be issued.'
+  );
+  if (reason === null) return;
+  if (!reason.trim()) return alert('A cancellation reason is required.');
+
+  try {
+    const snap = await api.get(window.projectAwareRef('payment_closeups'));
+    if (!snap.exists()) return alert('No issued close-up statements found.');
+
+    const updates = [];
+    const now = Date.now();
+    const adminBy = (window.currentUser && (window.currentUser.email || window.currentUser.name)) || 'Admin';
+
+    snap.forEach(c => {
+      const v = c.val() || {};
+      // Cancel all previously issued statements that are not already cancelled
+      if (v.status !== 'CANCELLED_BY_ADMIN') {
+        updates.push(
+          api.update(window.projectAwareRef(`payment_closeups/${c.key}`), {
+            status: 'CANCELLED_BY_ADMIN',
+            cancelledBy: adminBy,
+            cancelledAt: now,
+            cancelReason: reason.trim(),
+            studentAccepted: false,
+            refundForfeited: false
+          })
+        );
+      }
+    });
+
+    if (!updates.length) return alert('No active close-up statements to cancel.');
+    await Promise.all(updates);
+
+    alert(`Cancelled ${updates.length} previous close-up statement(s). You can now issue fresh statements immediately.`);
+    window.mrpspCuLoadAdminList?.();
+    window.mrpspCuLoadUserList?.();
+  } catch (err) {
+    alert('Could not cancel previous statements: ' + (err?.message || err));
+  }
+};
 </script>
 </body>
 </html>
