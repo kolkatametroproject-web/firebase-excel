@@ -5125,24 +5125,48 @@ window.mrpspCuAutoGenerate = async function () {
     : `<p class="pay-muted" style="padding:12px;">No payment records found for this student.</p>`;
 };
 
-// 11. Admin Sent List (Inline View PDF + Optional Download)
+// Helper: check if a close-up statement has passed its admin-set deadline
+function mrpspCuIsExpired(r) {
+  if (!r) return false;
+  if (r.studentAccepted || r.status === 'CLOSED_BOTH_ACCEPTED') return false;
+  if (r.status === 'EXPIRED_MISSED' || r.refundForfeited) return true;
+  const dl = Number(r.signDeadlineAt || 0);
+  return dl > 0 && Date.now() > dl;
+}
+
+function mrpspCuFmtDeadline(ts) {
+  return ts ? new Date(ts).toLocaleString('en-IN', {
+    day: '2-digit', month: 'short', year: 'numeric',
+    hour: '2-digit', minute: '2-digit', hour12: true
+  }) : 'Not set';
+}
+
+// 11. Admin Sent List (Shows exact deadline, expired status, inline View PDF + Optional Download)
 window.mrpspCuLoadAdminList = async function () {
   const wrap = document.getElementById('cuAdminSentList');
   if (!wrap || !window.isAdmin) return;
+  await window.mrpspCuCheckExpired?.();
   const snap = await get(projectAwareRef('payment_closeups'));
   const rows = [];
   if (snap.exists()) snap.forEach(c => { rows.push({ key: c.key, ...c.val() }); window._cuCache[c.key] = c.val(); });
   rows.sort((a, b) => (b.adminSignedAt || 0) - (a.adminSignedAt || 0));
   if (!rows.length) { wrap.innerHTML = '<p class="pay-muted" style="padding:12px;">No statements sent yet.</p>'; return; }
-  wrap.innerHTML = `<table><thead><tr><th>Student</th><th>Verified</th><th>Sent On</th><th>Status</th><th>Student Verify</th><th>PDF</th></tr></thead><tbody>` +
+  wrap.innerHTML = `<table><thead><tr><th>Student</th><th>Verified</th><th>Sent On</th><th>Deadline</th><th>Status</th><th>Student Verify</th><th>PDF</th></tr></thead><tbody>` +
     rows.map(r => {
-      const cls = r.status === 'CLOSED_BOTH_ACCEPTED' ? 'ok' : r.status === 'CLAIM_RAISED' ? 'bad' : 'warn';
+      const expired = mrpspCuIsExpired(r);
+      const displayStatus = expired ? 'EXPIRED_MISSED' : (r.status || 'SENT_TO_USER');
+      const cls = displayStatus === 'CLOSED_BOTH_ACCEPTED' ? 'ok'
+        : (displayStatus === 'CLAIM_RAISED' || displayStatus === 'EXPIRED_MISSED') ? 'bad'
+        : 'warn';
       const vMethod = r.studentVerifyMethod || '-';
       return `<tr>
         <td><b>${mrpspEscPay(r.studentName)}</b></td>
         <td>₹${Number(r.totalVerified || 0).toFixed(2)}</td>
         <td>${r.adminSignedAt ? new Date(r.adminSignedAt).toLocaleString() : '-'}</td>
-        <td><span class="pay-chip ${cls}">${mrpspEscPay(r.status)}</span></td>
+        <td style="font-size:12px;color:${expired ? '#b91c1c' : '#334155'};font-weight:${expired ? '700' : '400'};">
+          ${mrpspEscPay(mrpspCuFmtDeadline(r.signDeadlineAt))}${expired ? ' (MISSED)' : ''}
+        </td>
+        <td><span class="pay-chip ${cls}">${mrpspEscPay(displayStatus)}</span></td>
         <td>${mrpspEscPay(vMethod)}${r.userResponseNote ? `<br><small>${mrpspEscPay(r.userResponseNote)}</small>` : ''}</td>
         <td style="white-space:nowrap;">
           <button type="button" class="info" style="padding:5px 10px;font-size:11px;" onclick="window.mrpspCuViewPdf(window._cuCache['${r.key}'])"><i class="fas fa-eye"></i> View</button>
@@ -5153,10 +5177,11 @@ window.mrpspCuLoadAdminList = async function () {
     }).join('') + `</tbody></table>`;
 };
 
-// 12. Student List (Inline View PDF, Optional Download, Accept via Sign/Face, or Raise Claim)
+// 12. Student List (Hides & locks Sign/Claim buttons when deadline has passed)
 window.mrpspCuLoadUserList = async function () {
   const wrap = document.getElementById('cuUserList');
   if (!wrap || !auth.currentUser) return;
+  await window.mrpspCuCheckExpired?.();
   const snap = await get(projectAwareRef('payment_closeups'));
   const mine = [];
   if (snap.exists()) {
@@ -5174,17 +5199,36 @@ window.mrpspCuLoadUserList = async function () {
     return;
   }
   wrap.innerHTML = mine.map(r => {
-    const cls = r.status === 'CLOSED_BOTH_ACCEPTED' ? 'ok' : r.status === 'CLAIM_RAISED' ? 'bad' : 'warn';
-    const actions = r.status === 'SENT_TO_USER'
-      ? `<button type="button" class="success" onclick="window.mrpspCuOpenAcceptModal('${r.key}')"><i class="fas fa-pen-nib"></i> Sign / Face Verify &amp; Accept</button>
-         <button type="button" class="danger" onclick="window.mrpspCuRaiseClaim('${r.key}')"><i class="fas fa-flag"></i> Raise Claim</button>`
-      : '';
-    return `<div style="border:1px solid #cbd5e1;border-radius:12px;padding:14px;margin-bottom:12px;background:#fff;">
+    const expired = mrpspCuIsExpired(r);
+    const displayStatus = expired ? 'EXPIRED_MISSED' : (r.status || 'SENT_TO_USER');
+    const cls = displayStatus === 'CLOSED_BOTH_ACCEPTED' ? 'ok'
+      : (displayStatus === 'CLAIM_RAISED' || displayStatus === 'EXPIRED_MISSED') ? 'bad'
+      : 'warn';
+
+    let actions = '';
+    if (displayStatus === 'SENT_TO_USER') {
+      actions = `
+        <button type="button" class="success" onclick="window.mrpspCuOpenAcceptModal('${r.key}')"><i class="fas fa-pen-nib"></i> Sign / Face Verify &amp; Accept</button>
+        <button type="button" class="danger" onclick="window.mrpspCuRaiseClaim('${r.key}')"><i class="fas fa-flag"></i> Raise Claim</button>`;
+    } else if (expired) {
+      actions = `
+        <button type="button" disabled style="opacity:.6;cursor:not-allowed;background:#e5e7eb;color:#4b5563;">
+          <i class="fas fa-lock"></i> Signing Locked (Deadline Passed)
+        </button>`;
+    }
+
+    return `<div style="border:1px solid ${expired ? '#fecaca' : '#cbd5e1'};border-radius:12px;padding:14px;margin-bottom:12px;background:#fff;">
       <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
         <b>Close-Up Statement — ₹${Number(r.totalVerified || 0).toFixed(2)} Verified (${r.txnCount || 0} txns)</b>
-        <span class="pay-chip ${cls}">${mrpspEscPay(r.status)}</span>
+        <span class="pay-chip ${cls}">${mrpspEscPay(displayStatus)}</span>
       </div>
-      <div class="pay-muted" style="margin:6px 0;">Signed by ${mrpspEscPay(r.adminSignedBy || 'Admin')} on ${r.adminSignedAt ? new Date(r.adminSignedAt).toLocaleString() : '-'}<br>${r.adminNote ? `Note: ${mrpspEscPay(r.adminNote)}` : ''}</div>
+      <div class="pay-muted" style="margin:6px 0;">
+        Signed by ${mrpspEscPay(r.adminSignedBy || 'Admin')} on ${r.adminSignedAt ? new Date(r.adminSignedAt).toLocaleString() : '-'}<br>
+        <span style="color:${expired ? '#b91c1c' : '#334155'};font-weight:${expired ? '700' : '600'};">
+          Signing Deadline: ${mrpspEscPay(mrpspCuFmtDeadline(r.signDeadlineAt))}${expired ? ' (MISSED — Refund Eligibility Closed)' : ''}
+        </span>
+        ${r.adminNote ? `<br>Note: ${mrpspEscPay(r.adminNote)}` : ''}
+      </div>
       ${r.studentVerifyMethod ? `<div style="font-size:12px;color:#065f46;margin-bottom:6px;"><b>Student Verified via:</b> ${mrpspEscPay(r.studentVerifyMethod)}</div>` : ''}
       ${r.userResponseNote ? `<div style="font-size:12px;margin-bottom:8px;"><b>Response:</b> ${mrpspEscPay(r.userResponseNote)}</div>` : ''}
       <div style="display:flex;gap:8px;flex-wrap:wrap;">
@@ -5196,8 +5240,14 @@ window.mrpspCuLoadUserList = async function () {
   }).join('');
 };
 
-// 13. Student Raise Claim
+// 13. Student Raise Claim (Blocked after deadline)
 window.mrpspCuRaiseClaim = async function (key) {
+  const rec = window._cuCache?.[key];
+  if (mrpspCuIsExpired(rec)) {
+    await window.mrpspCuCheckExpired?.();
+    window.mrpspCuLoadUserList();
+    return alert('Signing deadline has passed. Claims can no longer be raised for this cycle.');
+  }
   const note = prompt('Describe the missing payment or discrepancy for your claim:');
   if (!note || !note.trim()) return alert('A reason is required to raise a claim.');
   await update(projectAwareRef(`payment_closeups/${key}`), {
@@ -5210,8 +5260,14 @@ window.mrpspCuRaiseClaim = async function (key) {
   window.mrpspCuLoadUserList();
 };
 
-// 14. Student Acceptance Modal (Signature OR Face Verification)
-window.mrpspCuOpenAcceptModal = function (key) {
+// 14. Student Acceptance Modal (Blocked after deadline)
+window.mrpspCuOpenAcceptModal = async function (key) {
+  const rec = window._cuCache?.[key];
+  if (mrpspCuIsExpired(rec)) {
+    await window.mrpspCuCheckExpired?.();
+    window.mrpspCuLoadUserList();
+    return alert('Signing deadline has passed. This statement is locked and refund eligibility is forfeited.');
+  }
   window._cuActiveAcceptKey = key;
   document.getElementById('cuStudentAcceptModal')?.classList.remove('hidden');
   window.mrpspCuInitSigPad('cuStudentSigCanvas');
@@ -5262,6 +5318,13 @@ window.mrpspCuSwitchAcceptMethod = async function (method) {
 
 window.mrpspCuConfirmAcceptWithSig = async function () {
   const key = window._cuActiveAcceptKey;
+  const rec = window._cuCache?.[key];
+  if (mrpspCuIsExpired(rec)) {
+    window.mrpspCuCloseAcceptModal();
+    await window.mrpspCuCheckExpired?.();
+    window.mrpspCuLoadUserList();
+    return alert('Signing deadline has passed. This statement is now locked.');
+  }
   const c = document.getElementById('cuStudentSigCanvas');
   if (!key || !c?._hasInk) return alert('Please draw your signature first.');
   await update(projectAwareRef(`payment_closeups/${key}`), {
@@ -5280,6 +5343,13 @@ window.mrpspCuConfirmAcceptWithSig = async function () {
 
 window.mrpspCuVerifyFaceAndAccept = async function () {
   const key = window._cuActiveAcceptKey;
+  const rec = window._cuCache?.[key];
+  if (mrpspCuIsExpired(rec)) {
+    window.mrpspCuCloseAcceptModal();
+    await window.mrpspCuCheckExpired?.();
+    window.mrpspCuLoadUserList();
+    return alert('Signing deadline has passed. This statement is now locked.');
+  }
   const v = document.getElementById('cuFaceVideo');
   const st = document.getElementById('cuFaceStatus');
   if (!key || !v || !window._cuFaceStream) return alert('Start the camera first.');
@@ -5324,7 +5394,6 @@ window.mrpspCuVerifyFaceAndAccept = async function () {
     if (st) st.textContent = 'Verification error: ' + (e?.message || e);
   }
 };
-
 // 15. Shared PDF Builder + Inline View (No Download Required) + Optional Download
 window.mrpspCuBuildPdfDoc = function (data) {
   const { jsPDF } = window.jspdf || {};
