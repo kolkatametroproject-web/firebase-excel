@@ -27258,7 +27258,18 @@ document.addEventListener("click", (e) => { if (e.target.closest("#btnFundWorkfl
     return new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), Number(m[4]), Number(m[5]), 0, 0).getTime();
   }
 
-  // Strictly fetch PRIMARY PERSONAL EMAIL (personalEmail1) from System Oversight — NEVER returns @metro.project
+  function getActiveDeadlineValue() {
+    const inputs = Array.from(document.querySelectorAll('#cuAdminDeadline'));
+    const activeInput = inputs.find(el => el.offsetParent !== null) || inputs[0];
+    return (activeInput?.value || '').trim();
+  }
+
+  function isBlockedEmail(email) {
+    const e = String(email || '').trim().toLowerCase();
+    return !e || e.endsWith('@metro.project');
+  }
+
+  // Strictly fetch PRIMARY PERSONAL EMAIL (personalEmail1) from System Oversight — same source used by Resend
   async function getRegisteredPersonalEmail(studentUid) {
     const api = window.fmFirebase;
     if (!api || typeof window.projectAwareRef !== 'function' || !studentUid) return '';
@@ -27266,9 +27277,26 @@ document.addEventListener("click", (e) => { if (e.target.closest("#btnFundWorkfl
     if (!uSnap.exists()) return '';
     const u = uSnap.val() || {};
     const email = String(u.personalEmail1 || '').trim();
-    if (!email || email.toLowerCase().endsWith('@metro.project')) return '';
+    if (isBlockedEmail(email)) return '';
     return email;
   }
+
+  // Wrap window.mrpspSendPaymentEmail so NO auto-mailer can send to @metro.project
+  function installMailerGuard() {
+    if (typeof window.mrpspSendPaymentEmail === 'function' && !window.mrpspSendPaymentEmail._personalGuard) {
+      const origSend = window.mrpspSendPaymentEmail;
+      const guarded = async function (toEmail, name, typeLabel, meta, bodyText) {
+        if (isBlockedEmail(toEmail)) {
+          console.warn('[MRPSP Mail Guard] Blocked email to @metro.project:', toEmail, typeLabel);
+          throw new Error('Blocked: Cannot send to @metro.project. Set personalEmail1 in System Oversight.');
+        }
+        return origSend.call(this, toEmail, name, typeLabel, meta, bodyText);
+      };
+      guarded._personalGuard = true;
+      window.mrpspSendPaymentEmail = guarded;
+    }
+  }
+  installMailerGuard();
 
   function buildApprovedCloseupEmail(record, deadlineTs, type) {
     const deadlineStr = fmtTs(deadlineTs);
@@ -27347,7 +27375,10 @@ Metro Railway Platform Safety Project (MRPSP)`
     };
   }
 
+  // Single unified dispatcher used by Sign & Send, Auto Expiry, and Resend
   async function dispatchApprovedEmail(studentUid, record, deadlineTs, type) {
+    installMailerGuard();
+
     const to = await getRegisteredPersonalEmail(studentUid);
     if (!to) {
       return {
@@ -27382,7 +27413,7 @@ Metro Railway Platform Safety Project (MRPSP)`
   }
 
   // Resend button — reads fresh personalEmail1 live
-  window.mrpspCuResendEmail = async function (key) {
+  const resendEmailFn = async function (key) {
     if (!window.isAdmin) return alert('Administrator access required.');
     const rec = window._cuCache?.[key];
     if (!rec) return alert('Statement not found. Click Refresh and try again.');
@@ -27392,8 +27423,8 @@ Metro Railway Platform Safety Project (MRPSP)`
     alert(res.msg);
   };
 
-  // Sign & Send — strictly uses #cuAdminDeadline (NO 4-day default) & strictly sends to personalEmail1
-  window.mrpspCuSignAndSend = async function () {
+  // Sign & Send — strictly uses visible #cuAdminDeadline & strictly sends to personalEmail1
+  const signAndSendFn = async function () {
     if (!window.isAdmin) return alert('Admin only.');
     if (!window._cuDraft) return alert('Click Auto-Generate Close-Up first.');
     const canvas = document.getElementById('cuAdminSigCanvas');
@@ -27405,7 +27436,7 @@ Metro Railway Platform Safety Project (MRPSP)`
     }
 
     const studentUid = window._cuDraft.studentUid;
-    const deadlineVal = (document.getElementById('cuAdminDeadline')?.value || '').trim();
+    const deadlineVal = getActiveDeadlineValue();
     if (!deadlineVal) {
       return alert('Please set a Signing Deadline in step 1B before sending.');
     }
@@ -27463,7 +27494,7 @@ Metro Railway Platform Safety Project (MRPSP)`
       const now = Date.now();
       const record = {
         ...window._cuDraft,
-        studentEmail: personalEmail, // Stored as personalEmail1, never @metro.project
+        studentEmail: personalEmail, // Stored strictly as personalEmail1, never @metro.project
         txns: mergedTxns,
         txnCount: mergedTxns.length,
         totalVerified,
@@ -27505,8 +27536,22 @@ Metro Railway Platform Safety Project (MRPSP)`
     }
   };
 
-  window.mrpspCuSendEmailHelper = dispatchApprovedEmail;
-  window.mrpspCuSendToPersonalEmail = dispatchApprovedEmail;
+  function lockGlobal(name, fn) {
+    try {
+      Object.defineProperty(window, name, {
+        value: fn,
+        writable: false,
+        configurable: false
+      });
+    } catch (_) {
+      window[name] = fn;
+    }
+  }
+
+  lockGlobal('mrpspCuResendEmail', resendEmailFn);
+  lockGlobal('mrpspCuSignAndSend', signAndSendFn);
+  lockGlobal('mrpspCuSendEmailHelper', dispatchApprovedEmail);
+  lockGlobal('mrpspCuSendToPersonalEmail', dispatchApprovedEmail);
 })();
 </script>
   <script>
