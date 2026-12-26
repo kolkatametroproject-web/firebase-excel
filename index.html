@@ -27266,7 +27266,7 @@ document.addEventListener("click", (e) => { if (e.target.closest("#btnFundWorkfl
     return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
   }
 
-  // Strictly fetch PRIMARY PERSONAL EMAIL (DISPATCH DEFAULT) from System Oversight (users/{uid}/personalEmail1)
+  // Strictly fetch PRIMARY PERSONAL EMAIL (DISPATCH DEFAULT) from System Oversight
   async function getRegisteredPersonalEmail(studentUid) {
     const api = window.fmFirebase;
     if (!api || typeof window.projectAwareRef !== 'function' || !studentUid) return '';
@@ -27276,8 +27276,86 @@ document.addEventListener("click", (e) => { if (e.target.closest("#btnFundWorkfl
     return String(u.personalEmail1 || '').trim();
   }
 
-  // Manual email trigger ONLY — uses personalEmail1 and your original mrpspSendPaymentEmail directly
-  async function sendCloseupEmailManual(studentUid, record, deadlineTs, type) {
+  // Your exact approved structured email template
+  function buildApprovedCloseupEmail(record, deadlineTs, type) {
+    const deadlineStr = fmtTs(deadlineTs);
+    const verifiedAmt = `INR ${Number(record.totalVerified || 0).toFixed(2)}`;
+    const pendingAmt = `INR ${Number(record.totalPending || 0).toFixed(2)}`;
+    const txnCount = record.txnCount || (Array.isArray(record.txns) ? record.txns.length : 0);
+    const refId = record.key
+      ? `CLU-${String(record.key).slice(-6).toUpperCase()}`
+      : `CLU-${String(record.adminSignedAt || Date.now()).slice(-6)}`;
+
+    if (type === 'EXPIRED') {
+      return {
+        subject: `[MRPSP Notice] Payment Close-Up Window Expired (${refId}) — Refund Eligibility Closed`,
+        body:
+`Dear ${record.studentName || 'Student'},
+
+This is an official notification from the Metro Railway Platform Safety Project (MRPSP) Finance Portal.
+
+The signing window for your Payment Close-Up Statement has expired without your digital signature or verification.
+
+STATEMENT SUMMARY
+------------------------------------------------------------
+Reference ID        : ${refId}
+Student Name        : ${record.studentName || '-'}
+Total Verified Paid : ${verifiedAmt}
+Pending Amount      : ${pendingAmt}
+Transactions Listed : ${txnCount}
+Signing Deadline    : ${deadlineStr} (MISSED)
+Current Status      : EXPIRED_MISSED
+------------------------------------------------------------
+
+REFUND POLICY NOTICE
+In accordance with MRPSP closing policy, failure to sign or raise a formal claim before the stipulated deadline results in automatic forfeiture of refund eligibility for this closing cycle. The signing portal for this statement is now locked.
+
+If you believe this occurred due to a technical issue, please contact the Project Head / Administrator with your Reference ID at the earliest.
+
+Regards,
+System Administrator
+Metro Railway Platform Safety Project (MRPSP)`
+      };
+    }
+
+    return {
+      subject: `[Action Required] Sign Your MRPSP Payment Close-Up Statement (${refId}) — Deadline: ${deadlineStr}`,
+      body:
+`Dear ${record.studentName || 'Student'},
+
+Your official MRPSP Payment Close-Up Statement has been audited, verified, and digitally signed by the Administrator. Your confirmation is now required to finalize this closing cycle.
+
+STATEMENT SUMMARY
+------------------------------------------------------------
+Reference ID        : ${refId}
+Student Name        : ${record.studentName || '-'}
+Total Verified Paid : ${verifiedAmt}
+Pending Amount      : ${pendingAmt}
+Transactions Listed : ${txnCount}
+Verified & Signed By: ${record.adminSignedBy || 'System Administrator'}
+Issued On           : ${fmtTs(record.adminSignedAt)}
+SIGNING DEADLINE    : ${deadlineStr}
+------------------------------------------------------------
+
+HOW TO COMPLETE YOUR VERIFICATION
+1. Log in to the MRPSP Portal.
+2. Open: Member Payment -> My Close-Up Statements.
+3. Click "View PDF" to inspect all itemized Bill Nos / Payment IDs and amounts.
+4. Click "Sign / Face Verify & Accept" to finalize using your digital signature or Face ID.
+    (If any transaction appears incorrect, click "Raise Claim" before the deadline.)
+
+IMPORTANT DEADLINE & REFUND NOTICE
+If you do not sign or raise a formal claim before ${deadlineStr},
+the signing option will be locked automatically and you will NOT be eligible for any refund under this closing cycle.
+
+Regards,
+System Administrator
+Metro Railway Platform Safety Project (MRPSP)`
+    };
+  }
+
+  // Send strictly to personalEmail1 via your portal mailer
+  async function dispatchApprovedEmail(studentUid, record, deadlineTs, type) {
     const to = await getRegisteredPersonalEmail(studentUid);
     if (!to) {
       return {
@@ -27286,14 +27364,7 @@ document.addEventListener("click", (e) => { if (e.target.closest("#btnFundWorkfl
       };
     }
 
-    const deadlineStr = fmtTs(deadlineTs);
-    const subject = type === 'EXPIRED'
-      ? `Payment Close-Up Window Expired — Refund Eligibility Closed`
-      : `Action Required: Sign Your Payment Close-Up Statement (Deadline: ${deadlineStr})`;
-
-    const message = type === 'EXPIRED'
-      ? `The signing window for your Payment Close-Up Statement expired on ${deadlineStr} without your signature. As per policy, refund eligibility for this cycle is now closed.`
-      : `Your Payment Close-Up Statement (Total Verified: INR ${Number(record.totalVerified || 0).toFixed(2)}) has been signed by Admin. Please log in to Member Payment -> My Close-Up Statements to view and sign before ${deadlineStr}. Missing the deadline forfeits refund eligibility for this cycle.`;
+    const { subject, body } = buildApprovedCloseupEmail(record, deadlineTs, type);
 
     if (typeof window.mrpspSendPaymentEmail === 'function') {
       try {
@@ -27306,7 +27377,7 @@ document.addEventListener("click", (e) => { if (e.target.closest("#btnFundWorkfl
             purpose: subject,
             paymentDate: new Date().toLocaleDateString('en-CA')
           },
-          message
+          body
         );
         return { ok: true, to, msg: `Email sent to ${to}` };
       } catch (err) {
@@ -27318,18 +27389,18 @@ document.addEventListener("click", (e) => { if (e.target.closest("#btnFundWorkfl
     return { ok: false, to, msg: 'window.mrpspSendPaymentEmail is not loaded on this page.' };
   }
 
-  // One-click Resend / Send Email button handler for Admin
+  // One-click Resend Email button handler for Admin
   window.mrpspCuResendEmail = async function (key) {
     if (!window.isAdmin) return alert('Administrator access required.');
     const rec = window._cuCache?.[key];
     if (!rec) return alert('Statement not found. Click Refresh and try again.');
     const deadline = rec.signDeadlineAt || (rec.adminSignedAt ? rec.adminSignedAt + DEFAULT_WINDOW_DAYS * DAY_MS : Date.now());
     const type = rec.status === 'EXPIRED_MISSED' ? 'EXPIRED' : 'SENT';
-    const res = await sendCloseupEmailManual(rec.studentUid, { ...rec, key }, deadline, type);
+    const res = await dispatchApprovedEmail(rec.studentUid, { ...rec, key }, deadline, type);
     alert(res.msg);
   };
 
-  // Pre-fill Admin deadline input (+4 days in local time) only when empty after Auto-Generate
+  // Pre-fill Admin deadline input (+4 days local time) only when empty after Auto-Generate
   const _origAutoGen = window.mrpspCuAutoGenerate;
   window.mrpspCuAutoGenerate = async function () {
     if (typeof _origAutoGen === 'function') await _origAutoGen();
@@ -27339,7 +27410,7 @@ document.addEventListener("click", (e) => { if (e.target.closest("#btnFundWorkfl
     }
   };
 
-  // Updated Sign & Send: exact local deadline, 28-day gap, cumulative merge, keeps student-signed, NO auto-email
+  // Updated Sign & Send: exact local deadline, personalEmail1, 28-day gap, cumulative merge, auto-sends approved email
   window.mrpspCuSignAndSend = async function () {
     if (!window.isAdmin) return alert('Admin only.');
     if (!window._cuDraft) return alert('Click Auto-Generate Close-Up first.');
@@ -27362,7 +27433,6 @@ document.addEventListener("click", (e) => { if (e.target.closest("#btnFundWorkfl
     }
 
     try {
-      // Strictly fetch personalEmail1 from System Oversight
       const personalEmail = await getRegisteredPersonalEmail(studentUid);
       if (!personalEmail) {
         return alert(
@@ -27416,7 +27486,7 @@ document.addEventListener("click", (e) => { if (e.target.closest("#btnFundWorkfl
         totalVerified,
         totalPending,
         adminNote: (document.getElementById('cuAdminNote')?.value || '').trim(),
-        adminSignedBy: (window.currentUser && (window.currentUser.name || window.currentUser.email)) || 'Admin',
+        adminSignedBy: (window.currentUser && (window.currentUser.name || window.currentUser.email)) || 'System Administrator',
         adminSignedEmail: (window.currentUser && window.currentUser.email) || '',
         adminSignedAt: now,
         signDeadlineAt,
@@ -27430,16 +27500,18 @@ document.addEventListener("click", (e) => { if (e.target.closest("#btnFundWorkfl
         respondedAt: null
       };
 
-      await api.push(window.projectAwareRef('payment_closeups'), record);
+      const pushed = await api.push(window.projectAwareRef('payment_closeups'), record);
 
       if (oldUnsignedKeys.length) {
-        await Promise.all(oldUnsignedKeys.map(k => api.remove(window.projectAwareRef(`payment_closeups/${k}`))));
+        await Promise.all(oldUnsignedKeys.map(k => api.remove(projectAwareRef(`payment_closeups/${k}`))));
       }
 
+      const mailRes = await dispatchApprovedEmail(studentUid, { ...record, key: pushed.key }, signDeadlineAt, 'SENT');
+
       alert(
-        `Signed close-up saved and sent to ${record.studentName}.\n` +
-        `Exact Deadline: ${fmtTs(signDeadlineAt)}\n` +
-        `(No auto-email was sent. Click the Email button in the list to send it.)`
+        `✅ Signed close-up sent to ${record.studentName}.\n` +
+        `Deadline: ${fmtTs(signDeadlineAt)}\n` +
+        `Email: ${mailRes.msg}`
       );
       window._cuDraft = null;
       document.getElementById('cuPreviewWrap')?.classList.add('hidden');
@@ -27450,8 +27522,8 @@ document.addEventListener("click", (e) => { if (e.target.closest("#btnFundWorkfl
     }
   };
 
-  window.mrpspCuSendEmailHelper = sendCloseupEmailManual;
-  window.mrpspCuSendToPersonalEmail = sendCloseupEmailManual;
+  window.mrpspCuSendEmailHelper = dispatchApprovedEmail;
+  window.mrpspCuSendToPersonalEmail = dispatchApprovedEmail;
 })();
 </script>
   <script>
