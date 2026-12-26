@@ -27250,6 +27250,76 @@ Metro Railway Platform Safety Project (MRPSP)`
     return { ok: false, to, msg: 'window.mrpspSendPaymentEmail is not loaded on this page.' };
   }
 
+  // Auto-expiry checker: marks EXPIRED_MISSED, sends EXPIRED email once to personalEmail1, refreshes lists
+  let _expiryCheckRunning = false;
+
+  async function checkAndExpireCloseups() {
+    if (_expiryCheckRunning) return;
+    const api = window.fmFirebase;
+    if (!api || typeof window.projectAwareRef !== 'function') return;
+
+    _expiryCheckRunning = true;
+    try {
+      const snap = await api.get(window.projectAwareRef('payment_closeups'));
+      if (!snap.exists()) return;
+
+      const now = Date.now();
+      const tasks = [];
+
+      snap.forEach(c => {
+        const key = c.key;
+        const v = c.val() || {};
+        const deadline = Number(v.signDeadlineAt || 0);
+        const alreadySigned = Boolean(v.studentAccepted) || v.status === 'CLOSED_BOTH_ACCEPTED';
+        const isCancelled = v.status === 'CANCELLED_BY_ADMIN';
+        const isOpen = v.status === 'SENT_TO_USER' || (!v.status && !alreadySigned);
+
+        if (!deadline || alreadySigned || isCancelled || now <= deadline) return;
+
+        if (isOpen || (v.status === 'EXPIRED_MISSED' && !v.expiryEmailSent)) {
+          tasks.push((async () => {
+            const updates = {
+              status: 'EXPIRED_MISSED',
+              refundForfeited: true,
+              expiredAt: v.expiredAt || now
+            };
+
+            if (!v.expiryEmailSent) {
+              const mailRes = await dispatchApprovedEmail(
+                v.studentUid,
+                { ...v, key, ...updates },
+                deadline,
+                'EXPIRED'
+              );
+              if (mailRes.ok) {
+                updates.expiryEmailSent = true;
+                updates.expiryEmailSentTo = mailRes.to;
+                updates.expiryEmailSentAt = now;
+              } else {
+                console.warn(`[MRPSP Expiry] Email not sent for ${key}:`, mailRes.msg);
+              }
+            }
+
+            await api.update(window.projectAwareRef(`payment_closeups/${key}`), updates);
+            if (window._cuCache && window._cuCache[key]) {
+              Object.assign(window._cuCache[key], updates);
+            }
+          })());
+        }
+      });
+
+      if (tasks.length) {
+        await Promise.all(tasks);
+        window.mrpspCuLoadAdminList?.();
+        window.mrpspCuLoadUserList?.();
+      }
+    } catch (err) {
+      console.warn('[MRPSP Expiry Check] Error:', err);
+    } finally {
+      _expiryCheckRunning = false;
+    }
+  }
+
   // Resend button — reads fresh personalEmail1 live
   const resendEmailFn = async function (key) {
     if (!window.isAdmin) return alert('Administrator access required.');
@@ -27332,7 +27402,7 @@ Metro Railway Platform Safety Project (MRPSP)`
       const now = Date.now();
       const record = {
         ...window._cuDraft,
-        studentEmail: personalEmail, // Stored strictly as personalEmail1, never @metro.project
+        studentEmail: personalEmail,
         txns: mergedTxns,
         txnCount: mergedTxns.length,
         totalVerified,
@@ -27374,12 +27444,15 @@ Metro Railway Platform Safety Project (MRPSP)`
     }
   };
 
+  // Silent lock so any older duplicate assignment cannot overwrite or throw TypeError
   function lockGlobal(name, fn) {
     try {
       Object.defineProperty(window, name, {
-        value: fn,
-        writable: false,
-        configurable: false
+        get() { return fn; },
+        set() {
+          console.warn(`[MRPSP] Ignored duplicate overwrite of window.${name}`);
+        },
+        configurable: true
       });
     } catch (_) {
       window[name] = fn;
@@ -27390,6 +27463,11 @@ Metro Railway Platform Safety Project (MRPSP)`
   lockGlobal('mrpspCuSignAndSend', signAndSendFn);
   lockGlobal('mrpspCuSendEmailHelper', dispatchApprovedEmail);
   lockGlobal('mrpspCuSendToPersonalEmail', dispatchApprovedEmail);
+  lockGlobal('mrpspCuCheckExpired', checkAndExpireCloseups);
+
+  // Run expiry check on load and every 60 seconds
+  setTimeout(checkAndExpireCloseups, 2500);
+  setInterval(checkAndExpireCloseups, 60 * 1000);
 })();
 </script>
   <script>
