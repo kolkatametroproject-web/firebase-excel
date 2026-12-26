@@ -27146,10 +27146,19 @@ document.addEventListener("click", (e) => { if (e.target.closest("#btnFundWorkfl
   });
 })();
 </script>
-  <script>
+ <script>
 (function () {
   const MIN_GAP_DAYS = 28;
-  const DAY_MS = 24 * 60 * 60 * 1000;
+  const HOUR_MS = 60 * 60 * 1000;
+  const DAY_MS = 24 * HOUR_MS;
+  const EXT_WINDOW_MS = 24 * HOUR_MS; // Request valid for 24h after missing deadline
+  const EXT_GRANT_MS = 24 * HOUR_MS;  // Admin grants +24h signing window
+
+  function esc(v) {
+    return String(v ?? '').replace(/[&<>"']/g, s => ({
+      '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+    }[s]));
+  }
 
   function fmtTs(ts) {
     return ts ? new Date(ts).toLocaleString('en-IN', {
@@ -27174,6 +27183,24 @@ document.addEventListener("click", (e) => { if (e.target.closest("#btnFundWorkfl
   function isBlockedEmail(email) {
     const e = String(email || '').trim().toLowerCase();
     return !e || e.endsWith('@metro.project');
+  }
+
+  function isExpired(r) {
+    if (!r) return false;
+    if (r.studentAccepted || r.status === 'CLOSED_BOTH_ACCEPTED') return false;
+    if (r.status === 'EXPIRED_MISSED' || r.refundForfeited) return true;
+    const dl = Number(r.signDeadlineAt || 0);
+    return dl > 0 && Date.now() > dl;
+  }
+
+  function canRequestExtension(r) {
+    if (!isExpired(r)) return false;
+    if (r.status === 'CANCELLED_BY_ADMIN') return false;
+    if (r.extensionUsed) return false; // One-time 24h extension only
+    if (r.extensionRequestStatus === 'PENDING' || r.extensionRequestStatus === 'REJECTED') return false;
+    const dl = Number(r.signDeadlineAt || 0);
+    if (!dl) return false;
+    return (Date.now() - dl) <= EXT_WINDOW_MS;
   }
 
   // Strictly fetch PRIMARY PERSONAL EMAIL (personalEmail1) from System Oversight — same source used by Resend
@@ -27238,7 +27265,7 @@ Current Status      : EXPIRED_MISSED
 REFUND POLICY NOTICE
 In accordance with MRPSP closing policy, failure to sign or raise a formal claim before the stipulated deadline results in automatic forfeiture of refund eligibility for this closing cycle. The signing portal for this statement is now locked.
 
-If you believe this occurred due to a technical issue, please contact the Project Head / Administrator with your Reference ID at the earliest.
+If you missed this deadline, you may log in to the portal and submit a one-time 24-hour extension request within 24 hours of the missed deadline.
 
 Regards,
 System Administrator
@@ -27282,7 +27309,7 @@ Metro Railway Platform Safety Project (MRPSP)`
     };
   }
 
-  // Single unified dispatcher used by Sign & Send, Auto Expiry, and Resend
+  // Single unified dispatcher used by Sign & Send, Auto Expiry, Extension Approval, and Resend
   async function dispatchApprovedEmail(studentUid, record, deadlineTs, type) {
     installMailerGuard();
 
@@ -27319,11 +27346,12 @@ Metro Railway Platform Safety Project (MRPSP)`
     return { ok: false, to, msg: 'window.mrpspSendPaymentEmail is not loaded on this page.' };
   }
 
- let _expiryCheckRunning = false;
+  // Auto-expiry checker (runs only after login)
+  let _expiryCheckRunning = false;
 
   async function checkAndExpireCloseups() {
     if (_expiryCheckRunning) return;
-    if (!window.auth?.currentUser) return; // Prevents Permission denied before login
+    if (!window.auth?.currentUser) return;
     const api = window.fmFirebase;
     if (!api || typeof window.projectAwareRef !== 'function') return;
 
@@ -27383,7 +27411,6 @@ Metro Railway Platform Safety Project (MRPSP)`
         window.mrpspCuLoadUserList?.();
       }
     } catch (err) {
-      // Ignore permission errors if Firebase rules restrict non-admin bulk reads
       if (!String(err?.message || err).includes('Permission denied')) {
         console.warn('[MRPSP Expiry Check] Error:', err);
       }
@@ -27391,6 +27418,285 @@ Metro Railway Platform Safety Project (MRPSP)`
       _expiryCheckRunning = false;
     }
   }
+
+  // Global Cancel All Previous Issued (single global option, no selective per-row cancel)
+  const cancelAllPreviousFn = async function () {
+    if (!window.isAdmin) return alert('Administrator access required.');
+    if (!confirm('Cancel ALL previously issued unsigned/missed close-up statements for everyone? Signed statements will remain untouched.')) return;
+
+    const api = window.fmFirebase;
+    if (!api || typeof window.projectAwareRef !== 'function') {
+      return alert('Firebase bridge is not ready yet.');
+    }
+
+    try {
+      const snap = await api.get(window.projectAwareRef('payment_closeups'));
+      if (!snap.exists()) return alert('No close-up statements found.');
+
+      const updates = {};
+      let count = 0;
+      const now = Date.now();
+      const by = (window.currentUser && (window.currentUser.name || window.currentUser.email)) || 'System Administrator';
+
+      snap.forEach(c => {
+        const v = c.val() || {};
+        const isSigned = Boolean(v.studentAccepted) || v.status === 'CLOSED_BOTH_ACCEPTED';
+        if (!isSigned && v.status !== 'CANCELLED_BY_ADMIN') {
+          updates[`${c.key}/status`] = 'CANCELLED_BY_ADMIN';
+          updates[`${c.key}/cancelledAt`] = now;
+          updates[`${c.key}/cancelledBy`] = by;
+          count++;
+        }
+      });
+
+      if (!count) return alert('No open or missed statements to cancel.');
+
+      await api.update(window.projectAwareRef('payment_closeups'), updates);
+      alert(`✅ Cancelled ${count} previously issued close-up statement(s). You can now issue new close-ups.`);
+      window.mrpspCuLoadAdminList?.();
+      window.mrpspCuLoadUserList?.();
+    } catch (err) {
+      alert('Failed to cancel previous statements: ' + (err?.message || err));
+    }
+  };
+
+  // Student: Request 24h Extension (valid ONLY within 24h of missing deadline)
+  const requestExtensionFn = async function (key) {
+    const rec = window._cuCache?.[key];
+    if (!rec) return alert('Statement not found. Click Refresh and try again.');
+    if (!canRequestExtension(rec)) {
+      return alert('The 24-hour window to request an extension has closed (or an extension was already used).');
+    }
+    const reason = prompt('Enter a brief reason for requesting a 24-hour signing extension:');
+    if (reason === null) return;
+    if (!reason.trim()) return alert('Please provide a reason for your extension request.');
+
+    const api = window.fmFirebase;
+    if (!api || typeof window.projectAwareRef !== 'function') return alert('Firebase bridge is not ready.');
+
+    try {
+      await api.update(window.projectAwareRef(`payment_closeups/${key}`), {
+        extensionRequestStatus: 'PENDING',
+        extensionRequestedAt: Date.now(),
+        extensionReason: reason.trim()
+      });
+      alert('✅ Extension request sent to the Administrator. You will receive an email once approved.');
+      window.mrpspCuLoadUserList?.();
+    } catch (err) {
+      alert('Could not submit request: ' + (err?.message || err));
+    }
+  };
+
+  // Admin: Grant +24h Extension
+  const grantExtensionFn = async function (key) {
+    if (!window.isAdmin) return alert('Administrator access required.');
+    const rec = window._cuCache?.[key];
+    if (!rec) return alert('Statement not found. Click Refresh and try again.');
+    if (!confirm(`Grant a 24-hour signing extension to ${rec.studentName || 'this student'}?`)) return;
+
+    const api = window.fmFirebase;
+    if (!api || typeof window.projectAwareRef !== 'function') return alert('Firebase bridge is not ready.');
+
+    const newDeadlineAt = Date.now() + EXT_GRANT_MS;
+    const by = (window.currentUser && (window.currentUser.name || window.currentUser.email)) || 'System Administrator';
+
+    try {
+      const updates = {
+        status: 'SENT_TO_USER',
+        refundForfeited: false,
+        signDeadlineAt: newDeadlineAt,
+        expiryEmailSent: false,
+        extensionUsed: true,
+        extensionRequestStatus: 'APPROVED',
+        extensionApprovedBy: by,
+        extensionApprovedAt: Date.now()
+      };
+
+      await api.update(window.projectAwareRef(`payment_closeups/${key}`), updates);
+      const mailRes = await dispatchApprovedEmail(rec.studentUid, { ...rec, ...updates, key }, newDeadlineAt, 'SENT');
+
+      alert(
+        `✅ 24-hour extension granted to ${rec.studentName}.\n` +
+        `New Deadline: ${fmtTs(newDeadlineAt)}\n` +
+        `Email: ${mailRes.msg}`
+      );
+      window.mrpspCuLoadAdminList?.();
+    } catch (err) {
+      alert('Could not grant extension: ' + (err?.message || err));
+    }
+  };
+
+  // Admin: Reject Extension Request
+  const rejectExtensionFn = async function (key) {
+    if (!window.isAdmin) return alert('Administrator access required.');
+    if (!confirm('Reject this 24-hour extension request?')) return;
+
+    const api = window.fmFirebase;
+    if (!api || typeof window.projectAwareRef !== 'function') return;
+
+    try {
+      await api.update(window.projectAwareRef(`payment_closeups/${key}`), {
+        extensionRequestStatus: 'REJECTED',
+        extensionRejectedAt: Date.now()
+      });
+      alert('Extension request rejected.');
+      window.mrpspCuLoadAdminList?.();
+    } catch (err) {
+      alert('Failed to reject request: ' + (err?.message || err));
+    }
+  };
+
+  // Updated Student List Renderer
+  const loadUserListFn = async function () {
+    const wrap = document.getElementById('cuUserList');
+    const api = window.fmFirebase;
+    const uid = window.auth?.currentUser?.uid;
+    if (!wrap || !api || !uid) return;
+
+    await checkAndExpireCloseups();
+    const snap = await api.get(window.projectAwareRef('payment_closeups'));
+    const mine = [];
+    window._cuCache = window._cuCache || {};
+
+    if (snap.exists()) {
+      snap.forEach(c => {
+        const v = c.val() || {};
+        if (v.studentUid === uid) {
+          mine.push({ key: c.key, ...v });
+          window._cuCache[c.key] = v;
+        }
+      });
+    }
+
+    mine.sort((a, b) => (b.adminSignedAt || 0) - (a.adminSignedAt || 0));
+    if (!mine.length) {
+      wrap.innerHTML = '<p class="pay-muted">No close-up statements have been sent to you yet.</p>';
+      return;
+    }
+
+    wrap.innerHTML = mine.map(r => {
+      const expired = isExpired(r);
+      const eligibleForExt = canRequestExtension(r);
+      const displayStatus = expired ? 'EXPIRED_MISSED' : (r.status || 'SENT_TO_USER');
+      const cls = displayStatus === 'CLOSED_BOTH_ACCEPTED' ? 'ok'
+        : (displayStatus === 'CLAIM_RAISED' || displayStatus === 'EXPIRED_MISSED') ? 'bad'
+        : 'warn';
+
+      let actions = '';
+      if (displayStatus === 'SENT_TO_USER') {
+        actions = `
+          <button type="button" class="success" onclick="window.mrpspCuOpenAcceptModal('${r.key}')"><i class="fas fa-pen-nib"></i> Sign / Face Verify &amp; Accept</button>
+          <button type="button" class="danger" onclick="window.mrpspCuRaiseClaim('${r.key}')"><i class="fas fa-flag"></i> Raise Claim</button>`;
+      } else if (expired) {
+        actions = `
+          <button type="button" disabled style="opacity:.6;cursor:not-allowed;background:#e5e7eb;color:#4b5563;">
+            <i class="fas fa-lock"></i> Signing Locked (Deadline Passed)
+          </button>`;
+        if (eligibleForExt) {
+          const minsLeft = Math.max(1, Math.floor((Number(r.signDeadlineAt) + EXT_WINDOW_MS - Date.now()) / 60000));
+          const hrsLeft = Math.floor(minsLeft / 60);
+          const remMins = minsLeft % 60;
+          actions += `
+            <button type="button" class="warning" onclick="window.mrpspCuRequestExtension('${r.key}')">
+              <i class="fas fa-clock"></i> Request 24h Extension (${hrsLeft}h ${remMins}m left)
+            </button>`;
+        } else if (r.extensionRequestStatus === 'PENDING') {
+          actions += `<span class="pay-chip warn">Extension Request Pending Admin Approval</span>`;
+        } else if (r.extensionRequestStatus === 'REJECTED') {
+          actions += `<span class="pay-chip bad">Extension Request Rejected</span>`;
+        } else if (r.extensionUsed) {
+          actions += `<span class="pay-chip bad">24h Extension Already Used</span>`;
+        } else {
+          actions += `<span class="pay-chip bad">24h Request Window Closed</span>`;
+        }
+      }
+
+      return `<div style="border:1px solid ${expired ? '#fecaca' : '#cbd5e1'};border-radius:12px;padding:14px;margin-bottom:12px;background:#fff;">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+          <b>Close-Up Statement — ₹${Number(r.totalVerified || 0).toFixed(2)} Verified (${r.txnCount || 0} txns)</b>
+          <span class="pay-chip ${cls}">${esc(displayStatus)}</span>
+        </div>
+        <div class="pay-muted" style="margin:6px 0;">
+          Signed by ${esc(r.adminSignedBy || 'Admin')} on ${r.adminSignedAt ? new Date(r.adminSignedAt).toLocaleString() : '-'}<br>
+          <span style="color:${expired ? '#b91c1c' : '#334155'};font-weight:${expired ? '700' : '600'};">
+            Signing Deadline: ${esc(fmtTs(r.signDeadlineAt))}${expired ? ' (MISSED — Refund Eligibility Closed)' : ''}
+          </span>
+          ${r.extensionUsed ? `<br><span style="color:#0369a1;font-weight:600;">One-time 24h extension was applied.</span>` : ''}
+          ${r.adminNote ? `<br>Note: ${esc(r.adminNote)}` : ''}
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+          <button type="button" class="info" onclick="window.mrpspCuViewPdf(window._cuCache['${r.key}'])"><i class="fas fa-eye"></i> View PDF</button>
+          <button type="button" class="secondary" onclick="window.mrpspCuDownloadPdf(window._cuCache['${r.key}'])"><i class="fas fa-download"></i> Download PDF</button>
+          ${actions}
+        </div>
+      </div>`;
+    }).join('');
+  };
+
+  // Updated Admin List Renderer (with Approve +24h / Reject for pending requests)
+  const loadAdminListFn = async function () {
+    const wrap = document.getElementById('cuAdminSentList');
+    const api = window.fmFirebase;
+    if (!wrap || !window.isAdmin || !api) return;
+
+    await checkAndExpireCloseups();
+    const snap = await api.get(window.projectAwareRef('payment_closeups'));
+    const rows = [];
+    window._cuCache = window._cuCache || {};
+
+    if (snap.exists()) {
+      snap.forEach(c => {
+        rows.push({ key: c.key, ...c.val() });
+        window._cuCache[c.key] = c.val();
+      });
+    }
+
+    rows.sort((a, b) => (b.adminSignedAt || 0) - (a.adminSignedAt || 0));
+    if (!rows.length) {
+      wrap.innerHTML = '<p class="pay-muted" style="padding:12px;">No statements sent yet.</p>';
+      return;
+    }
+
+    wrap.innerHTML = `<table><thead><tr><th>Student</th><th>Verified</th><th>Sent On</th><th>Deadline</th><th>Status</th><th>Extension / Verify</th><th>PDF</th></tr></thead><tbody>` +
+      rows.map(r => {
+        const expired = isExpired(r);
+        const displayStatus = expired ? 'EXPIRED_MISSED' : (r.status || 'SENT_TO_USER');
+        const cls = displayStatus === 'CLOSED_BOTH_ACCEPTED' ? 'ok'
+          : (displayStatus === 'CLAIM_RAISED' || displayStatus === 'EXPIRED_MISSED') ? 'bad'
+          : 'warn';
+
+        let extHtml = esc(r.studentVerifyMethod || '-');
+        if (r.userResponseNote) extHtml += `<br><small>${esc(r.userResponseNote)}</small>`;
+
+        if (r.extensionRequestStatus === 'PENDING') {
+          extHtml = `
+            <div style="font-size:11px;color:#92400e;font-weight:700;margin-bottom:4px;">
+              Requested 24h Extension<br>
+              <span style="font-weight:400;">"${esc(r.extensionReason || '-')}"</span>
+            </div>
+            <button type="button" class="success" style="padding:4px 8px;font-size:10px;" onclick="window.mrpspCuGrantExtension('${r.key}')">Approve +24h</button>
+            <button type="button" class="danger" style="padding:4px 8px;font-size:10px;" onclick="window.mrpspCuRejectExtension('${r.key}')">Reject</button>`;
+        } else if (r.extensionUsed && !r.studentAccepted) {
+          extHtml += `<br><span class="pay-chip" style="font-size:10px;">+24h Ext Used</span>`;
+        }
+
+        return `<tr>
+          <td><b>${esc(r.studentName)}</b></td>
+          <td>₹${Number(r.totalVerified || 0).toFixed(2)}</td>
+          <td>${r.adminSignedAt ? new Date(r.adminSignedAt).toLocaleString() : '-'}</td>
+          <td style="font-size:12px;color:${expired ? '#b91c1c' : '#334155'};font-weight:${expired ? '700' : '400'};">
+            ${esc(fmtTs(r.signDeadlineAt))}${expired ? ' (MISSED)' : ''}
+          </td>
+          <td><span class="pay-chip ${cls}">${esc(displayStatus)}</span></td>
+          <td>${extHtml}</td>
+          <td style="white-space:nowrap;">
+            <button type="button" class="info" style="padding:5px 10px;font-size:11px;" onclick="window.mrpspCuViewPdf(window._cuCache['${r.key}'])"><i class="fas fa-eye"></i> View</button>
+            <button type="button" class="secondary" style="padding:5px 10px;font-size:11px;" onclick="window.mrpspCuDownloadPdf(window._cuCache['${r.key}'])"><i class="fas fa-download"></i></button>
+            <button type="button" class="warning" style="padding:5px 9px;font-size:11px;" onclick="window.mrpspCuResendEmail('${r.key}')" title="Resend Email"><i class="fas fa-envelope"></i></button>
+          </td>
+        </tr>`;
+      }).join('') + `</tbody></table>`;
+  };
 
   // Resend button — reads fresh personalEmail1 live
   const resendEmailFn = async function (key) {
@@ -27489,6 +27795,8 @@ Metro Railway Platform Safety Project (MRPSP)`
         studentAccepted: false,
         refundForfeited: false,
         expiryEmailSent: false,
+        extensionUsed: false,
+        extensionRequestStatus: '',
         status: 'SENT_TO_USER',
         userResponseNote: '',
         respondedAt: null
@@ -27536,8 +27844,14 @@ Metro Railway Platform Safety Project (MRPSP)`
   lockGlobal('mrpspCuSendEmailHelper', dispatchApprovedEmail);
   lockGlobal('mrpspCuSendToPersonalEmail', dispatchApprovedEmail);
   lockGlobal('mrpspCuCheckExpired', checkAndExpireCloseups);
+  lockGlobal('mrpspCuCancelAllPrevious', cancelAllPreviousFn);
+  lockGlobal('mrpspCuRequestExtension', requestExtensionFn);
+  lockGlobal('mrpspCuGrantExtension', grantExtensionFn);
+  lockGlobal('mrpspCuRejectExtension', rejectExtensionFn);
+  lockGlobal('mrpspCuLoadUserList', loadUserListFn);
+  lockGlobal('mrpspCuLoadAdminList', loadAdminListFn);
 
-  // Run expiry check on load and every 60 seconds
+  // Run expiry check on load (only after login) and every 60 seconds
   setTimeout(checkAndExpireCloseups, 2500);
   setInterval(checkAndExpireCloseups, 60 * 1000);
 })();
