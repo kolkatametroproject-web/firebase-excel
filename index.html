@@ -27543,53 +27543,41 @@ Metro Railway Platform Safety Project (MRPSP)`
 // Cancel all previously issued close-up statements (and ignore them in the 28-day gap check)
 window.mrpspCuCancelAllPrevious = async function () {
   if (!window.isAdmin) return alert('Administrator access required.');
+  if (!confirm('Cancel ALL previously issued unsigned/missed close-up statements for everyone? Signed statements will remain untouched.')) return;
+
   const api = window.fmFirebase;
   if (!api || typeof window.projectAwareRef !== 'function') {
     return alert('Firebase bridge is not ready yet.');
   }
 
-  const reason = prompt(
-    'This will CANCEL all previously issued (unclosed) Payment Close-Up statements.\n' +
-    'Students will no longer be able to sign them.\n\n' +
-    'Enter mandatory cancellation reason:',
-    'Cancelled by Admin — fresh statement cycle will be issued.'
-  );
-  if (reason === null) return;
-  if (!reason.trim()) return alert('A cancellation reason is required.');
-
   try {
     const snap = await api.get(window.projectAwareRef('payment_closeups'));
-    if (!snap.exists()) return alert('No issued close-up statements found.');
+    if (!snap.exists()) return alert('No close-up statements found.');
 
-    const updates = [];
+    const updates = {};
+    let count = 0;
     const now = Date.now();
-    const adminBy = (window.currentUser && (window.currentUser.email || window.currentUser.name)) || 'Admin';
+    const by = (window.currentUser && (window.currentUser.name || window.currentUser.email)) || 'System Administrator';
 
     snap.forEach(c => {
       const v = c.val() || {};
-      // Cancel all previously issued statements that are not already cancelled
-      if (v.status !== 'CANCELLED_BY_ADMIN') {
-        updates.push(
-          api.update(window.projectAwareRef(`payment_closeups/${c.key}`), {
-            status: 'CANCELLED_BY_ADMIN',
-            cancelledBy: adminBy,
-            cancelledAt: now,
-            cancelReason: reason.trim(),
-            studentAccepted: false,
-            refundForfeited: false
-          })
-        );
+      const isSigned = Boolean(v.studentAccepted) || v.status === 'CLOSED_BOTH_ACCEPTED';
+      if (!isSigned && v.status !== 'CANCELLED_BY_ADMIN') {
+        updates[`${c.key}/status`] = 'CANCELLED_BY_ADMIN';
+        updates[`${c.key}/cancelledAt`] = now;
+        updates[`${c.key}/cancelledBy`] = by;
+        count++;
       }
     });
 
-    if (!updates.length) return alert('No active close-up statements to cancel.');
-    await Promise.all(updates);
+    if (!count) return alert('No open or missed statements to cancel.');
 
-    alert(`Cancelled ${updates.length} previous close-up statement(s). You can now issue fresh statements immediately.`);
+    await api.update(window.projectAwareRef('payment_closeups'), updates);
+    alert(`✅ Cancelled ${count} previously issued close-up statement(s). You can now issue new close-ups.`);
     window.mrpspCuLoadAdminList?.();
     window.mrpspCuLoadUserList?.();
   } catch (err) {
-    alert('Could not cancel previous statements: ' + (err?.message || err));
+    alert('Failed to cancel previous statements: ' + (err?.message || err));
   }
 };
 </script>
