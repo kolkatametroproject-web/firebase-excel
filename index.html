@@ -4888,15 +4888,7 @@ window.mrpspComputeBillRefundMath = function (bill) {
   return { totalAmount, adjAdded, origBase, refunded, remaining, isLockedNonRef };
 };
 
-// 2. Check if a bill can appear in the refund dropdown
-window.mrpspIsBillRefundable = function (bill) {
-  if (!bill) return false;
-  if (bill.type !== 'CREDIT') return false;
-  if (String(bill.status || 'Approved').toUpperCase() !== 'APPROVED') return false;
-  if (!bill.studentUid) return false;
-  const m = window.mrpspComputeBillRefundMath(bill);
-  return !m.isLockedNonRef && m.remaining > 0.009;
-};
+
 
 // 3. Populate Admin "Select Eligible Payment Bill" dropdown
 window.mrpspPopulateRefundBillDropdown = async function () {
@@ -4993,7 +4985,74 @@ window.mrpspRefundUpdatePreview = function () {
     `<div><small>REMAINING AFTER REFUND</small><b>₹${after.toFixed(2)}</b></div>`;
 };
 
-// 5. Admin issues a PENDING bill-wise refund (rest of bill stays untouched)
+// 1. Safe refundable check (handles Approved / APPROVED / VERIFIED / missing legacy status)
+window.mrpspIsBillRefundable = function (bill) {
+  if (!bill) return false;
+  const type = String(bill.type || '').trim().toUpperCase();
+  if (type !== 'CREDIT') return false;
+
+  const status = String(bill.status || 'Approved').trim().toUpperCase();
+  if (!['APPROVED', 'VERIFIED'].includes(status)) return false;
+
+  if (!bill.studentUid) return false;
+
+  const m = window.mrpspComputeBillRefundMath(bill);
+  return !m.isLockedNonRef && m.remaining > 0.009;
+};
+
+// 2. Populate dropdown using the REAL Firebase key (c.key) as option value
+window.mrpspPopulateRefundBillDropdown = async function () {
+  const sel = document.getElementById('mrpspRefundBillSelect');
+  if (!sel) return;
+  try {
+    const finSnap = await get(projectAwareRef('finance'));
+    const eligible = [];
+    window._mrpspRefundBillsCache = {};
+
+    if (finSnap.exists()) {
+      finSnap.forEach(c => {
+        const v = c.val() || {};
+        if (!window.mrpspIsBillRefundable(v)) return;
+        const m = window.mrpspComputeBillRefundMath(v);
+        const rec = {
+          key: c.key,
+          ...v,
+          billNo: v.billNo || v.paymentId || c.key,
+          studentName: v.studentName || v.studentEmail || v.studentUid,
+          _math: m
+        };
+        window._mrpspRefundBillsCache[c.key] = rec;
+        eligible.push(rec);
+      });
+    }
+
+    if (!eligible.length) {
+      sel.innerHTML = '<option value="">No refundable bills available</option>';
+      window.mrpspRefundUpdatePreview?.();
+      return;
+    }
+
+    sel.innerHTML =
+      '<option value="">-- Select Eligible Bill --</option>' +
+      eligible
+        .map(b => {
+          const adjTag = b._math.adjAdded > 0 ? ` | Adj(Non-Ref): ₹${b._math.adjAdded.toFixed(2)}` : '';
+          const label =
+            `${b.studentName} | Bill: ${b.billNo} | Paid: ₹${b._math.origBase.toFixed(2)}` +
+            `${adjTag} | Refunded: ₹${b._math.refunded.toFixed(2)} | Left: ₹${b._math.remaining.toFixed(2)}`;
+          return `<option value="${b.key}" data-student-uid="${b.studentUid}" data-remaining="${b._math.remaining.toFixed(2)}">${mrpspEscPay(label)}</option>`;
+        })
+        .join('');
+
+    sel.onchange = () => window.mrpspRefundUpdatePreview?.();
+    window.mrpspRefundUpdatePreview?.();
+  } catch (err) {
+    sel.innerHTML = '<option value="">Error loading bills</option>';
+    console.error('mrpspPopulateRefundBillDropdown error:', err);
+  }
+};
+
+// 3. Admin issues a PENDING bill-wise refund (with fallback lookup + clear error message)
 window.mrpspAdminMarkStudentRefund = async function () {
   if (!window.isAdmin) return alert('Administrator access required.');
 
@@ -5001,24 +5060,57 @@ window.mrpspAdminMarkStudentRefund = async function () {
   const amtInp = document.getElementById('mrpspRefundAmountInput');
   const noteInp = document.getElementById('mrpspRefundRemarksInput');
 
-  const billKey = sel?.value;
+  const rawSelected = (sel?.value || '').trim();
   const refundAmt = Number(amtInp?.value || 0);
   const remarks = (noteInp?.value || '').trim();
 
-  if (!billKey) return alert('Select an eligible payment bill first.');
+  if (!rawSelected) return alert('Select an eligible payment bill first.');
   if (!Number.isFinite(refundAmt) || refundAmt <= 0) {
     return alert('Enter a valid refund amount greater than zero.');
   }
 
   try {
-    const billSnap = await get(projectAwareRef(`finance/${billKey}`));
-    if (!billSnap.exists()) return alert('Selected bill not found.');
-    const bill = billSnap.val() || {};
-    if (!window.mrpspIsBillRefundable(bill)) {
-      return alert('This bill is non-refundable or already fully refunded.');
+    // First try direct key lookup in finance/{rawSelected}
+    let billKey = rawSelected;
+    let billSnap = await get(projectAwareRef(`finance/${billKey}`));
+    let bill = billSnap.exists() ? billSnap.val() : null;
+
+    // Fallback: if dropdown passed a billNo / paymentId instead of Firebase key, locate it
+    if (!bill) {
+      const allSnap = await get(projectAwareRef('finance'));
+      if (allSnap.exists()) {
+        allSnap.forEach(c => {
+          const v = c.val() || {};
+          if (
+            c.key === rawSelected ||
+            v.billNo === rawSelected ||
+            v.paymentId === rawSelected ||
+            v.paymentRequestKey === rawSelected
+          ) {
+            billKey = c.key;
+            bill = v;
+          }
+        });
+      }
+    }
+
+    if (!bill) {
+      return alert(`Bill not found in finance database for ID: ${rawSelected}`);
+    }
+
+    const type = String(bill.type || '').trim().toUpperCase();
+    const status = String(bill.status || 'Approved').trim().toUpperCase();
+    if (type !== 'CREDIT') {
+      return alert(`Selected entry is not a CREDIT bill (type: ${bill.type || 'missing'}).`);
+    }
+    if (!['APPROVED', 'VERIFIED'].includes(status)) {
+      return alert(`Selected bill is not approved yet (current status: ${bill.status || 'missing'}).`);
     }
 
     const m = window.mrpspComputeBillRefundMath(bill);
+    if (m.isLockedNonRef) {
+      return alert('This bill is locked as NON-REFUNDABLE and cannot be refunded.');
+    }
     if (refundAmt > m.remaining + 0.01) {
       return alert(`Refund amount exceeds remaining refundable balance (₹${m.remaining.toFixed(2)}).`);
     }
@@ -27461,7 +27553,7 @@ document.addEventListener("click", (e) => { if (e.target.closest("#btnFundWorkfl
   }, true);
 
   setInterval(() => { syncAdminBtns(); patchPaymentToggle(); }, 800);
-})();
+},true);
 </script>
   <script>
 // === FINAL INLINE PDF VIEWER WITH BILL NO (NO FORCED DOWNLOAD) ===
