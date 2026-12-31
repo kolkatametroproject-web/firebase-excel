@@ -21434,7 +21434,7 @@ function mrpspBuildDues(){
   const dueClearTotals={};
   const bankRefundTotals={};
   mrpspGetStudentWiseRefunds(mrpspPaymentCache.refunds||{}).forEach(r=>{
-    if(r.status==="CLOSED" && r.nonRefundableAdjustment!==true && r.studentUid && Number(r.amount)>0){
+    if(r.status==="CLOSED" && r.studentUid && Number(r.amount)>0){
       const amount=Number(r.amount)||0;
       refundedTotals[r.studentUid]=(refundedTotals[r.studentUid]||0)+amount;
       if(r.mode==="DUE_CLEAR") dueClearTotals[r.studentUid]=(dueClearTotals[r.studentUid]||0)+amount;
@@ -21758,7 +21758,7 @@ window.mrpspRenderSelectedDues=function(){
     ...mrpspGetStudentDueSettlementPayments(uid)
   ].sort((a,b)=>(b.verifiedAt||b.createdAt||0)-(a.verifiedAt||a.createdAt||0));
   // Show each approved bill with its cumulative bill-linked refunds. Cancelled refund cases are excluded.
-  const billRefunds=Object.entries(mrpspPaymentCache.refunds||{}).map(([key,r])=>({key,...r})).filter(r=>r && r.studentUid===uid && r.status!=="CANCELLED" && r.mode!=="DUE_CLEAR" && r.nonRefundableAdjustment!==true && Number(r.amount)>0 && (r.refundScope==="BILL" || r.paymentKey || r.billNo));
+  const billRefunds=Object.entries(mrpspPaymentCache.refunds||{}).map(([key,r])=>({key,...r})).filter(r=>r && r.studentUid===uid && r.status!=="CANCELLED" && Number(r.amount)>0 && (r.refundScope==="BILL" || r.paymentKey || r.billNo));
   const bills=mrpspBillApprovedPayments(uid).map(p=>{
     const billNo="MRPSP-RCPT-"+String(p.key).slice(-10).toUpperCase();
     const linked=billRefunds.filter(r=>r.paymentKey===p.key || r.billNo===billNo);
@@ -22044,70 +22044,10 @@ function mrpspComputeStudentRefundedTotal(uid, refundsMap, excludeKey = ""){
 }
 
 function mrpspGetStudentDueSettlementPayments(uid, fallbackName = ""){
-  if (!uid) return [];
-  const financeEntries = Object.entries(mrpspPaymentCache.finance || {}).map(([key, v]) => ({ key, ...v }));
-  const refundsMap = mrpspPaymentCache.refunds || {};
-  const results = [];
-  const seenRefundKeys = new Set();
-
-  financeEntries
-    .filter(x => x && x.source === "STUDENT_REFUND_DUE_SETTLEMENT" && x.status === "Approved" && x.studentUid === uid)
-    .forEach(f => {
-      const rKey = f.refundKey || "";
-      const r = rKey ? refundsMap[rKey] : null;
-      if (rKey) seenRefundKeys.add(rKey);
-      const amt = Number(f.amount || r?.amount) || 0;
-      if (amt <= 0) return;
-      const settledAt = Number(r?.closedAt || f.timestamp || r?.modeSelectedAt || r?.createdAt || 0);
-      results.push({
-        key: `DUE-SETTLE-${rKey || f.key}`,
-        refundKey: rKey,
-        financeKey: f.key,
-        dueSettlementPayment: true,
-        status: "VERIFIED",
-        verified: true,
-        amount: amt,
-        payerName: f.studentName || r?.studentName || fallbackName || "Student",
-        studentName: f.studentName || r?.studentName || fallbackName || "Student",
-        studentUid: uid,
-        purpose: f.desc || `Refund Adjusted to Dues${r?.remarks ? " — " + r.remarks : ""}`,
-        paymentMode: "Refund Settlement (Due Clear)",
-        createdAt: Number(r?.modeSelectedAt || settledAt),
-        verifiedAt: settledAt,
-        verifiedBy: f.by || r?.createdByEmail || "Administrator",
-        verificationNote: "Refund adjusted to dues (treated as verified payment).",
-        utr: `DUE-SETTLE-${String(rKey || f.key).slice(-8).toUpperCase()}`
-      });
-    });
-
-  Object.entries(refundsMap).forEach(([rk, r]) => {
-    if (!r || r.workflowType !== "STUDENT_WISE_REFUND" || r.mode !== "DUE_CLEAR" || r.status !== "CLOSED" || r.studentUid !== uid) return;
-    if (seenRefundKeys.has(rk)) return;
-    const amt = Number(r.amount) || 0;
-    if (amt <= 0) return;
-    const settledAt = Number(r.closedAt || r.modeSelectedAt || r.createdAt || 0);
-    results.push({
-      key: `DUE-SETTLE-${rk}`,
-      refundKey: rk,
-      financeKey: r.financeEntryKey || "",
-      dueSettlementPayment: true,
-      status: "VERIFIED",
-      verified: true,
-      amount: amt,
-      payerName: r.studentName || fallbackName || "Student",
-      studentName: r.studentName || fallbackName || "Student",
-      studentUid: uid,
-      purpose: `Refund Adjusted to Dues${r.remarks ? " — " + r.remarks : ""}`,
-      paymentMode: "Refund Settlement (Due Clear)",
-      createdAt: Number(r.modeSelectedAt || settledAt),
-      verifiedAt: settledAt,
-      verifiedBy: r.createdByEmail || "Administrator",
-      verificationNote: "Refund adjusted to dues (treated as verified payment).",
-      utr: `DUE-SETTLE-${String(rk).slice(-8).toUpperCase()}`
-    });
-  });
-
-  return results.sort((a, b) => (b.verifiedAt || b.createdAt || 0) - (a.verifiedAt || a.createdAt || 0));
+  // A Due Clear is a refund/dues adjustment, never a new student payment.
+  // Keep this compatibility helper empty so legacy callers cannot create
+  // fake verified-payment rows or paid receipts for refund adjustments.
+  return [];
 }
 
 window.mrpspOpenRefundQrModal = function(refundKey){
@@ -22222,8 +22162,7 @@ window.mrpspAdminMarkStudentRefund = async function(){
     if(billAmount<=0) return alert("The selected bill has no valid verified payment amount.");
 
     const activeRefunds=mrpspGetStudentWiseRefunds(liveRefunds).filter(r=>
-      r.status!=="CANCELLED" && r.mode!=="DUE_CLEAR" &&
-      r.nonRefundableAdjustment!==true && Number(r.amount)>0
+      r.status!=="CANCELLED" && Number(r.amount)>0
     );
     const billRefunded=activeRefunds
       .filter(r=>r.studentUid===bill.studentUid &&
