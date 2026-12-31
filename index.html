@@ -4802,42 +4802,526 @@ window.mrpspSyncPaymentAdminButtons = function () {
 
 // 2. Complete unified togglePaymentMode
 const _baseTogglePaymentMode = window.togglePaymentMode;
-window.togglePaymentMode = function (mode) {
-  const allowed = ['student', 'studentwise', 'previous', 'dues', 'bill', 'breakup', 'refund', 'verify', 'qr', 'requestall', 'cancelcredits', 'history', 'closeupAdmin', 'closeupUser'];
-  if (!allowed.includes(mode)) mode = 'student';
-  if (['verify', 'qr', 'previous', 'breakup', 'requestall', 'cancelcredits', 'closeupAdmin'].includes(mode) && !isAdmin) {
-    alert('Administrator access required.');
-    mode = 'dues';
-  }
-  allowed.forEach(name => {
-    const panel = document.getElementById(`paymentMode-${name}`);
-    if (panel) panel.classList.toggle('hidden', name !== mode);
-  });
-  const buttons = {
-    student: 'btnPaymentStudent', studentwise: 'btnPaymentStudentWise', previous: 'btnPaymentPrevious',
-    dues: 'btnPaymentDues', bill: 'btnPaymentBill', breakup: 'btnPaymentBreakup',
-    refund: 'btnPaymentRefund', verify: 'btnPaymentVerify', qr: 'btnPaymentQr',
-    requestall: 'btnPaymentRequestAll', cancelcredits: 'btnPaymentCancelCredits',
-    history: 'btnPaymentHistory', closeupAdmin: 'btnPaymentCloseupAdmin', closeupUser: 'btnPaymentCloseupUser'
-  };
-  Object.entries(buttons).forEach(([name, id]) => {
-    const button = document.getElementById(id);
-    if (!button) return;
-    button.classList.toggle('active', name === mode);
-    button.style.outline = name === mode ? '2px solid var(--metro-gold)' : '';
-  });
-  if (mode === 'verify') window.mrpspLoadPaymentReviewQueue?.();
-  if (mode === 'cancelcredits') window.mrpspLoadCancelablePaymentCredits?.();
-  if (mode === 'history') window.mrpspLoadMyPayments?.();
-  if (mode === 'closeupAdmin') {
-    window.mrpspCuInitSigPad?.('cuAdminSigCanvas');
-    window.mrpspCuLoadStudents?.();
-    window.mrpspCuLoadAdminList?.();
-  }
-  if (mode === 'closeupUser') window.mrpspCuLoadUserList?.();
-  if (['studentwise','previous','dues','bill','breakup','refund'].includes(mode)) window.mrpspLoadMemberPaymentDashboard?.(mode);
+/* =====================================================================
+   MRPSP UNIFIED PAYMENT, REFUND AUTO-ADJUST & OLD-BILL AUDIT ENGINE
+   - Carry-forward math is kept unchanged.
+   - No new bill is created when a student presses Refund Adjustment.
+   - Existing Admin-approved bill amount increases by adjusted amount,
+     marked NON-REFUNDABLE in Verified Payment History, and excluded
+     from the refund bill dropdown.
+===================================================================== */
+
+window._mrpspRefundBillsCache = {};
+window._mrpspOldBillsCache = {};
+window._mrpspOldBillsList = [];
+
+// 1. Core Bill Math Helper (Single Source of Truth)
+window.mrpspComputeBillRefundMath = function (bill) {
+  const b = bill || {};
+  const totalAmount = Number(b.amount || 0);
+  const adjAdded = Number(b.refundAdjustmentAdded || 0);
+  const origBase =
+    b.originalPaidAmount !== undefined && b.originalPaidAmount !== null
+      ? Math.max(0, Number(b.originalPaidAmount))
+      : Math.max(0, totalAmount - adjAdded);
+  const refunded = Number(b.refundedAmount || 0);
+  const isLockedNonRef =
+    b.nonRefundable === true ||
+    b.source === 'REFUND_DUE_ADJUSTMENT' ||
+    String(b.desc || '').toUpperCase().startsWith('NON-REFUNDABLE');
+  const remaining = isLockedNonRef ? 0 : Math.max(0, Number((origBase - refunded).toFixed(2)));
+  return { totalAmount, adjAdded, origBase, refunded, remaining, isLockedNonRef };
 };
 
+// 2. Check if a bill can appear in the refund dropdown
+window.mrpspIsBillRefundable = function (bill) {
+  if (!bill) return false;
+  if (bill.type !== 'CREDIT') return false;
+  if (String(bill.status || 'Approved').toUpperCase() !== 'APPROVED') return false;
+  if (!bill.studentUid) return false;
+  const m = window.mrpspComputeBillRefundMath(bill);
+  return !m.isLockedNonRef && m.remaining > 0.009;
+};
+
+// 3. Populate Admin "Select Eligible Payment Bill" dropdown
+window.mrpspPopulateRefundBillDropdown = async function () {
+  const sel = document.getElementById('mrpspRefundBillSelect');
+  if (!sel) return;
+  try {
+    const finSnap = await get(projectAwareRef('finance'));
+    const eligible = [];
+    window._mrpspRefundBillsCache = {};
+
+    if (finSnap.exists()) {
+      finSnap.forEach(c => {
+        const v = c.val() || {};
+        if (!window.mrpspIsBillRefundable(v)) return;
+        const m = window.mrpspComputeBillRefundMath(v);
+        const rec = {
+          key: c.key,
+          ...v,
+          billNo: v.billNo || v.paymentId || c.key,
+          studentName: v.studentName || v.studentEmail || v.studentUid,
+          _math: m
+        };
+        window._mrpspRefundBillsCache[c.key] = rec;
+        eligible.push(rec);
+      });
+    }
+
+    if (!eligible.length) {
+      sel.innerHTML = '<option value="">No refundable bills available</option>';
+      window.mrpspRefundUpdatePreview();
+      return;
+    }
+
+    sel.innerHTML =
+      '<option value="">-- Select Eligible Bill --</option>' +
+      eligible
+        .map(b => {
+          const adjTag = b._math.adjAdded > 0 ? ` | Adj(Non-Ref): ₹${b._math.adjAdded.toFixed(2)}` : '';
+          const label =
+            `${b.studentName} | Bill: ${b.billNo} | Paid: ₹${b._math.origBase.toFixed(2)}` +
+            `${adjTag} | Refunded: ₹${b._math.refunded.toFixed(2)} | Left: ₹${b._math.remaining.toFixed(2)}`;
+          return `<option value="${b.key}" data-student-uid="${b.studentUid}" data-remaining="${b._math.remaining.toFixed(2)}">${mrpspEscPay(label)}</option>`;
+        })
+        .join('');
+
+    sel.onchange = () => window.mrpspRefundUpdatePreview();
+    window.mrpspRefundUpdatePreview();
+  } catch (err) {
+    sel.innerHTML = '<option value="">Error loading bills</option>';
+    console.error('mrpspPopulateRefundBillDropdown error:', err);
+  }
+};
+
+// 4. Quick-fill % and note helpers + live preview card
+window.mrpspRefundSetQuick = function (pct) {
+  const sel = document.getElementById('mrpspRefundBillSelect');
+  const amtInp = document.getElementById('mrpspRefundAmountInput');
+  if (!amtInp) return;
+  if (!pct || pct <= 0) {
+    amtInp.value = '';
+    window.mrpspRefundUpdatePreview();
+    return;
+  }
+  const bill = window._mrpspRefundBillsCache?.[sel?.value];
+  if (!bill) return alert('Select an eligible bill first.');
+  amtInp.value = ((bill._math.remaining * pct) / 100).toFixed(2);
+  window.mrpspRefundUpdatePreview();
+};
+
+window.mrpspRefundSetNote = function (text) {
+  const inp = document.getElementById('mrpspRefundRemarksInput');
+  if (inp) inp.value = text || '';
+};
+
+window.mrpspRefundUpdatePreview = function () {
+  const box = document.getElementById('mrpspRefundLivePreview');
+  if (!box) return;
+  const sel = document.getElementById('mrpspRefundBillSelect');
+  const amt = Number(document.getElementById('mrpspRefundAmountInput')?.value || 0);
+  const bill = window._mrpspRefundBillsCache?.[sel?.value];
+
+  if (!bill) {
+    box.innerHTML =
+      `<div><small>SELECTED BILL</small><b>Choose a bill above</b></div>` +
+      `<div><small>REFUND AMOUNT</small><b>₹${amt.toFixed(2)}</b></div>` +
+      `<div><small>REMAINING AFTER REFUND</small><b>Awaiting selection</b></div>`;
+    return;
+  }
+
+  const after = Math.max(0, bill._math.remaining - amt);
+  box.innerHTML =
+    `<div><small>SELECTED BILL</small><b>${mrpspEscPay(bill.billNo)}</b></div>` +
+    `<div><small>REFUND AMOUNT</small><b>₹${amt.toFixed(2)}</b></div>` +
+    `<div><small>REMAINING AFTER REFUND</small><b>₹${after.toFixed(2)}</b></div>`;
+};
+
+// 5. Admin issues a PENDING bill-wise refund (rest of bill stays untouched)
+window.mrpspAdminMarkStudentRefund = async function () {
+  if (!window.isAdmin) return alert('Administrator access required.');
+
+  const sel = document.getElementById('mrpspRefundBillSelect');
+  const amtInp = document.getElementById('mrpspRefundAmountInput');
+  const noteInp = document.getElementById('mrpspRefundRemarksInput');
+
+  const billKey = sel?.value;
+  const refundAmt = Number(amtInp?.value || 0);
+  const remarks = (noteInp?.value || '').trim();
+
+  if (!billKey) return alert('Select an eligible payment bill first.');
+  if (!Number.isFinite(refundAmt) || refundAmt <= 0) {
+    return alert('Enter a valid refund amount greater than zero.');
+  }
+
+  try {
+    const billSnap = await get(projectAwareRef(`finance/${billKey}`));
+    if (!billSnap.exists()) return alert('Selected bill not found.');
+    const bill = billSnap.val() || {};
+    if (!window.mrpspIsBillRefundable(bill)) {
+      return alert('This bill is non-refundable or already fully refunded.');
+    }
+
+    const m = window.mrpspComputeBillRefundMath(bill);
+    if (refundAmt > m.remaining + 0.01) {
+      return alert(`Refund amount exceeds remaining refundable balance (₹${m.remaining.toFixed(2)}).`);
+    }
+
+    const ok = confirm(
+      `Confirm Pending Refund?\n\n` +
+      `Student: ${bill.studentName || bill.studentEmail || bill.studentUid}\n` +
+      `Bill: ${bill.billNo || bill.paymentId || billKey}\n` +
+      `Refund Amount: ₹${refundAmt.toFixed(2)}\n` +
+      `Left Refundable on Bill: ₹${Math.max(0, m.remaining - refundAmt).toFixed(2)}`
+    );
+    if (!ok) return;
+
+    await push(projectAwareRef('student_refunds'), {
+      sourceBillKey: billKey,
+      billNo: bill.billNo || bill.paymentId || billKey,
+      studentUid: bill.studentUid,
+      studentName: bill.studentName || '',
+      studentEmail: bill.studentEmail || '',
+      amount: Number(refundAmt.toFixed(2)),
+      status: 'PENDING',
+      remarks,
+      createdBy: auth.currentUser?.email || 'Admin',
+      createdAt: Date.now()
+    });
+
+    if (amtInp) amtInp.value = '';
+    if (noteInp) noteInp.value = '';
+    alert('✅ Pending refund created. Student can now press Adjust (Due Clear) or Credit to Account.');
+
+    await window.mrpspPopulateRefundBillDropdown();
+    if (typeof window.mrpspLoadMemberPaymentDashboard === 'function') {
+      await window.mrpspLoadMemberPaymentDashboard('refund');
+    }
+  } catch (err) {
+    console.error('mrpspAdminMarkStudentRefund error:', err);
+    alert('Could not create refund: ' + (err?.message || err));
+  }
+};
+
+// 6. Student presses Refund Adjustment (Due Clear):
+//    NO new bill created -> increases existing Admin-approved payment directly,
+//    marks NON-REFUNDABLE Refund Adjustment in history, excludes from refund list.
+window.mrpspStudentAdjustRefundToDue = async function (refundKey) {
+  if (!auth.currentUser) return alert('Please sign in first.');
+  if (!refundKey) return alert('Invalid refund record.');
+
+  const confirmAdj = confirm(
+    'Auto-adjust this refund into your existing Admin-approved payment?\n\n' +
+    '• No new bill will be created.\n' +
+    '• Your existing verified payment will increase by the adjusted amount.\n' +
+    '• Marked as NON-REFUNDABLE Refund Adjustment in payment history.\n' +
+    '• Excluded from future refund lists.'
+  );
+  if (!confirmAdj) return;
+
+  try {
+    const refundRef = projectAwareRef(`student_refunds/${refundKey}`);
+    const refSnap = await get(refundRef);
+    if (!refSnap.exists()) return alert('Refund record not found.');
+
+    const refund = refSnap.val() || {};
+    if (refund.studentUid !== auth.currentUser.uid && !window.isAdmin) {
+      return alert('You can only adjust your own refund.');
+    }
+    if (refund.status !== 'PENDING' && refund.status !== 'AWAITING_STUDENT_CHOICE') {
+      return alert(`This refund cannot be adjusted (status: ${refund.status}).`);
+    }
+
+    const adjAmount = Number(refund.amount || 0);
+    if (!Number.isFinite(adjAmount) || adjAmount <= 0) return alert('Invalid refund amount.');
+
+    const sourceBillKey = refund.sourceBillKey || refund.billKey || '';
+    if (!sourceBillKey) return alert('Missing source bill reference on this refund.');
+
+    const billRef = projectAwareRef(`finance/${sourceBillKey}`);
+    const billSnap = await get(billRef);
+    if (!billSnap.exists()) return alert('Original payment bill not found.');
+
+    const bill = billSnap.val() || {};
+    const m = window.mrpspComputeBillRefundMath(bill);
+    if (m.isLockedNonRef) return alert('Non-refundable entries cannot be adjusted again.');
+    if (adjAmount > m.remaining + 0.01) {
+      return alert(`Only ₹${m.remaining.toFixed(2)} is refundable on this bill.`);
+    }
+
+    const newRefundedTotal = Number((m.refunded + adjAmount).toFixed(2));
+    const newAdjAdded = Number((m.adjAdded + adjAmount).toFixed(2));
+    const newVerifiedAmount = Number((m.totalAmount + adjAmount).toFixed(2));
+    const newRemaining = Math.max(0, Number((m.origBase - newRefundedTotal).toFixed(2)));
+
+    const prevHistory = Array.isArray(bill.refundAdjustments) ? bill.refundAdjustments : [];
+    const newHistoryEntry = {
+      refundKey,
+      amount: adjAmount,
+      type: 'REFUND_ADJUSTMENT',
+      nonRefundable: true,
+      note: `NON-REFUNDABLE — Refund Adjustment from ${refundKey}`,
+      at: Date.now(),
+      by: auth.currentUser.email || auth.currentUser.uid
+    };
+
+    // Update existing Admin-approved payment (NO new bill pushed)
+    await update(billRef, {
+      amount: newVerifiedAmount,
+      originalPaidAmount: m.origBase,
+      refundAdjustmentAdded: newAdjAdded,
+      refundedAmount: newRefundedTotal,
+      remainingRefundable: newRemaining,
+      hasRefundAdjustment: true,
+      refundAdjustments: [...prevHistory, newHistoryEntry],
+      lastRefundAt: Date.now(),
+      lastRefundKey: refundKey
+    });
+
+    // Mark refund record as ADJUSTED_DUE_CLEAR
+    await update(refundRef, {
+      status: 'ADJUSTED_DUE_CLEAR',
+      settlementMode: 'DUE_CLEAR',
+      adjustedAt: Date.now(),
+      adjustedBy: auth.currentUser.email || auth.currentUser.uid,
+      appliedToBillKey: sourceBillKey,
+      billAmountBefore: m.totalAmount,
+      billAmountAfter: newVerifiedAmount,
+      sourceBillRefundedAfter: newRefundedTotal,
+      sourceBillRemainingAfter: newRemaining,
+      nonRefundable: true
+    });
+
+    alert(
+      `✅ Auto-adjustment complete!\n` +
+      `• Verified payment increased: ₹${m.totalAmount.toFixed(2)} → ₹${newVerifiedAmount.toFixed(2)}\n` +
+      `• Refunded on original bill: ₹${newRefundedTotal.toFixed(2)} (₹${newRemaining.toFixed(2)} left)\n` +
+      `• Marked NON-REFUNDABLE Refund Adjustment in history.`
+    );
+
+    await window.mrpspPopulateRefundBillDropdown();
+    if (window.isAdmin) await window.mrpspLoadOldBillsAudit();
+    if (typeof window.mrpspLoadMemberPaymentDashboard === 'function') {
+      await window.mrpspLoadMemberPaymentDashboard('refund');
+    }
+  } catch (err) {
+    console.error('mrpspStudentAdjustRefundToDue error:', err);
+    alert('Could not complete refund adjustment: ' + (err?.message || err));
+  }
+};
+
+// 7. Old Bills Check & Modify Engine (Admin)
+window.mrpspLoadOldBillsAudit = async function () {
+  const wrap = document.getElementById('mrpspOldBillsTableWrap');
+  if (!wrap) return;
+  if (!window.isAdmin) {
+    wrap.innerHTML = '<p style="color:#b91c1c;padding:12px;">Administrator access required.</p>';
+    return;
+  }
+  wrap.innerHTML = '<p class="pay-muted" style="padding:12px;">Loading old bills…</p>';
+  try {
+    const snap = await get(projectAwareRef('finance'));
+    const list = [];
+    window._mrpspOldBillsCache = {};
+
+    if (snap.exists()) {
+      snap.forEach(c => {
+        const v = c.val() || {};
+        if (v.type !== 'CREDIT') return;
+        const m = window.mrpspComputeBillRefundMath(v);
+        const rec = { key: c.key, ...v, _math: m };
+        window._mrpspOldBillsCache[c.key] = rec;
+        list.push(rec);
+      });
+    }
+
+    list.sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
+    window._mrpspOldBillsList = list;
+    window.mrpspRenderOldBillsTable();
+  } catch (err) {
+    wrap.innerHTML = `<p style="color:#b91c1c;padding:12px;">Error loading bills: ${mrpspEscPay(err?.message || err)}</p>`;
+  }
+};
+
+window.mrpspRenderOldBillsTable = function () {
+  const wrap = document.getElementById('mrpspOldBillsTableWrap');
+  if (!wrap) return;
+  const q = (document.getElementById('mrpspOldBillSearch')?.value || '').trim().toLowerCase();
+  const filter = document.getElementById('mrpspOldBillFilter')?.value || 'ALL';
+
+  const rows = (window._mrpspOldBillsList || []).filter(b => {
+    const m = b._math;
+    if (filter === 'REFUNDABLE' && !(m.remaining > 0.009 && !m.isLockedNonRef)) return false;
+    if (filter === 'HAS_ADJUSTMENT' && !(m.adjAdded > 0 || b.hasRefundAdjustment)) return false;
+    if (filter === 'FULLY_REFUNDED' && !(m.remaining <= 0.009 && m.refunded > 0)) return false;
+    if (filter === 'NON_REFUNDABLE' && !m.isLockedNonRef) return false;
+    if (!q) return true;
+    return [b.studentName, b.studentEmail, b.billNo, b.paymentId, b.desc, b.key].join(' ').toLowerCase().includes(q);
+  });
+
+  if (!rows.length) {
+    wrap.innerHTML = '<p class="pay-muted" style="padding:12px;">No matching bills found.</p>';
+    return;
+  }
+
+  wrap.innerHTML =
+    `<table>
+      <thead>
+        <tr>
+          <th>Date</th><th>Student</th><th>Bill / ID</th>
+          <th style="text-align:right">Orig. Paid</th>
+          <th style="text-align:right">Adj. (Non-Ref)</th>
+          <th style="text-align:right">Refunded</th>
+          <th style="text-align:right">Left Ref.</th>
+          <th>Status</th>
+          <th style="text-align:center">Action</th>
+        </tr>
+      </thead>
+      <tbody>` +
+    rows
+      .map(b => {
+        const m = b._math;
+        const dt = b.timestamp ? new Date(b.timestamp).toLocaleDateString('en-IN') : '-';
+        const cls = m.isLockedNonRef ? 'bad' : m.remaining > 0.009 ? 'ok' : 'warn';
+        const lbl = m.isLockedNonRef ? 'NON-REFUNDABLE' : m.remaining <= 0.009 ? 'EXHAUSTED' : (b.status || 'Approved');
+        return `<tr>
+          <td>${mrpspEscPay(dt)}</td>
+          <td><b>${mrpspEscPay(b.studentName || b.studentEmail || '-')}</b></td>
+          <td><code>${mrpspEscPay(b.billNo || b.paymentId || b.key)}</code></td>
+          <td style="text-align:right">₹${m.origBase.toFixed(2)}</td>
+          <td style="text-align:right;color:#92400e;">₹${m.adjAdded.toFixed(2)}</td>
+          <td style="text-align:right;color:#b91c1c;">₹${m.refunded.toFixed(2)}</td>
+          <td style="text-align:right;font-weight:800;color:#065f46;">₹${m.remaining.toFixed(2)}</td>
+          <td><span class="pay-chip ${cls}">${mrpspEscPay(lbl)}</span></td>
+          <td style="text-align:center;white-space:nowrap;">
+            <button type="button" class="warning" style="padding:5px 10px;font-size:11px;" onclick="window.mrpspOpenOldBillModal('${b.key}')">
+              <i class="fas fa-pen"></i> Check / Modify
+            </button>
+          </td>
+        </tr>`;
+      })
+      .join('') +
+    `</tbody></table>`;
+};
+
+window.mrpspOpenOldBillModal = function (billKey) {
+  const b = window._mrpspOldBillsCache?.[billKey];
+  if (!b) return alert('Bill not found.');
+  const m = b._math;
+
+  document.getElementById('obEditKey').value = billKey;
+  document.getElementById('obEditAmount').value = m.totalAmount.toFixed(2);
+  document.getElementById('obEditAdjAdded').value = m.adjAdded.toFixed(2);
+  document.getElementById('obEditRefunded').value = m.refunded.toFixed(2);
+  document.getElementById('obEditStatus').value = b.status || 'Approved';
+  document.getElementById('obEditDesc').value = b.desc || '';
+  document.getElementById('obEditNonRefundable').checked = Boolean(m.isLockedNonRef);
+  document.getElementById('obEditReason').value = '';
+
+  const auditCount = Array.isArray(b.auditHistory) ? b.auditHistory.length : 0;
+  document.getElementById('obEditMeta').innerHTML =
+    `<b>Bill Key:</b> <code>${mrpspEscPay(billKey)}</code> &nbsp;|&nbsp; ` +
+    `<b>Student:</b> ${mrpspEscPay(b.studentName || b.studentEmail || '-')} &nbsp;|&nbsp; ` +
+    `<b>Prior Edits:</b> ${auditCount}`;
+
+  window.mrpspPreviewOldBillCalc();
+  document.getElementById('mrpspOldBillEditModal')?.classList.remove('hidden');
+};
+
+window.mrpspCloseOldBillModal = function () {
+  document.getElementById('mrpspOldBillEditModal')?.classList.add('hidden');
+};
+
+window.mrpspPreviewOldBillCalc = function () {
+  const box = document.getElementById('obEditCalcBox');
+  if (!box) return;
+  const total = Number(document.getElementById('obEditAmount')?.value || 0);
+  const adjAdded = Number(document.getElementById('obEditAdjAdded')?.value || 0);
+  const refunded = Number(document.getElementById('obEditRefunded')?.value || 0);
+  const locked = Boolean(document.getElementById('obEditNonRefundable')?.checked);
+  const origBase = Math.max(0, total - adjAdded);
+  const left = locked ? 0 : Math.max(0, origBase - refunded);
+
+  box.innerHTML =
+    `Orig. Refundable Base: ₹${origBase.toFixed(2)} &nbsp;|&nbsp; ` +
+    `Remaining Refundable: ₹${left.toFixed(2)} &nbsp;|&nbsp; ` +
+    `Refund Dropdown: ${locked || left <= 0.009 ? 'HIDDEN' : 'VISIBLE'}`;
+};
+
+window.mrpspSaveOldBillChanges = async function () {
+  if (!window.isAdmin) return alert('Administrator access required.');
+  const key = document.getElementById('obEditKey')?.value;
+  const reason = (document.getElementById('obEditReason')?.value || '').trim();
+  if (!key) return alert('Invalid bill key.');
+  if (!reason) return alert('Please enter a mandatory reason for modifying this bill.');
+
+  const total = Number(document.getElementById('obEditAmount')?.value || 0);
+  const adjAdded = Number(document.getElementById('obEditAdjAdded')?.value || 0);
+  const refunded = Number(document.getElementById('obEditRefunded')?.value || 0);
+  const status = document.getElementById('obEditStatus')?.value || 'Approved';
+  const desc = (document.getElementById('obEditDesc')?.value || '').trim();
+  const locked = Boolean(document.getElementById('obEditNonRefundable')?.checked);
+
+  if (total < 0 || adjAdded < 0 || refunded < 0) return alert('Amounts cannot be negative.');
+
+  const origBase = Math.max(0, Number((total - adjAdded).toFixed(2)));
+  const remaining = locked ? 0 : Math.max(0, Number((origBase - refunded).toFixed(2)));
+
+  try {
+    const billRef = projectAwareRef(`finance/${key}`);
+    const snap = await get(billRef);
+    if (!snap.exists()) return alert('Bill no longer exists in database.');
+    const before = snap.val() || {};
+    const prevAudit = Array.isArray(before.auditHistory) ? before.auditHistory : [];
+
+    await update(billRef, {
+      amount: total,
+      originalPaidAmount: origBase,
+      refundAdjustmentAdded: adjAdded,
+      refundedAmount: refunded,
+      remainingRefundable: remaining,
+      hasRefundAdjustment: adjAdded > 0 || Boolean(before.hasRefundAdjustment),
+      nonRefundable: locked,
+      refundable: !locked && remaining > 0.009,
+      status,
+      desc,
+      lastModifiedAt: Date.now(),
+      lastModifiedBy: auth.currentUser?.email || 'Admin',
+      auditHistory: [
+        ...prevAudit,
+        {
+          at: Date.now(),
+          by: auth.currentUser?.email || 'Admin',
+          reason,
+          before: {
+            amount: Number(before.amount || 0),
+            refundAdjustmentAdded: Number(before.refundAdjustmentAdded || 0),
+            refundedAmount: Number(before.refundedAmount || 0),
+            nonRefundable: Boolean(before.nonRefundable),
+            status: before.status || 'Approved'
+          },
+          after: {
+            amount: total,
+            refundAdjustmentAdded: adjAdded,
+            refundedAmount: refunded,
+            remainingRefundable: remaining,
+            nonRefundable: locked,
+            status
+          }
+        }
+      ]
+    });
+
+    window.mrpspCloseOldBillModal();
+    alert('✅ Old bill updated and logged in audit history.');
+    await window.mrpspLoadOldBillsAudit();
+    await window.mrpspPopulateRefundBillDropdown();
+  } catch (err) {
+    console.error('mrpspSaveOldBillChanges error:', err);
+    alert('Could not update bill: ' + (err?.message || err));
+  }
+};
 // Re-sync Admin button visibility whenever payment module initializes
 const _baseInitPaymentFeatures = window.mrpspInitPaymentFeatures;
 window.mrpspInitPaymentFeatures = function () {
@@ -5045,259 +5529,7 @@ window.mrpspFilterReviewQueue = function () {
     </div>`;
   }).join('');
 };
-window._mrpspOldBillsCache = {};
-window._mrpspOldBillsList = [];
 
-// 1. Load all old CREDIT bills from Firebase
-window.mrpspLoadOldBillsAudit = async function () {
-  const wrap = document.getElementById('mrpspOldBillsTableWrap');
-  if (!wrap) return;
-  if (!window.isAdmin) {
-    wrap.innerHTML = '<p style="color:#b91c1c;padding:12px;">Administrator access required.</p>';
-    return;
-  }
-
-  wrap.innerHTML = '<p class="pay-muted" style="padding:12px;">Loading all old bills…</p>';
-  try {
-    const snap = await get(projectAwareRef('finance'));
-    const list = [];
-    window._mrpspOldBillsCache = {};
-
-    if (snap.exists()) {
-      snap.forEach(c => {
-        const v = c.val() || {};
-        if (v.type !== 'CREDIT') return;
-        const total = Number(v.amount || 0);
-        const adjAdded = Number(v.refundAdjustmentAdded || 0);
-        const origBase = Math.max(0, total - adjAdded);
-        const refunded = Number(v.refundedAmount || 0);
-        const isLockedNonRef =
-          v.nonRefundable === true ||
-          v.source === 'REFUND_DUE_ADJUSTMENT' ||
-          String(v.desc || '').toUpperCase().startsWith('NON-REFUNDABLE');
-        const left = isLockedNonRef ? 0 : Math.max(0, origBase - refunded);
-
-        const rec = {
-          key: c.key,
-          ...v,
-          _total: total,
-          _adjAdded: adjAdded,
-          _origBase: origBase,
-          _refunded: refunded,
-          _left: left,
-          _isNonRef: isLockedNonRef
-        };
-        window._mrpspOldBillsCache[c.key] = rec;
-        list.push(rec);
-      });
-    }
-
-    list.sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
-    window._mrpspOldBillsList = list;
-    window.mrpspRenderOldBillsTable();
-  } catch (err) {
-    wrap.innerHTML = `<p style="color:#b91c1c;padding:12px;">Error loading bills: ${mrpspEscPay(err?.message || err)}</p>`;
-  }
-};
-
-// 2. Render & filter the Old Bills Audit table
-window.mrpspRenderOldBillsTable = function () {
-  const wrap = document.getElementById('mrpspOldBillsTableWrap');
-  if (!wrap) return;
-
-  const q = (document.getElementById('mrpspOldBillSearch')?.value || '').trim().toLowerCase();
-  const filter = document.getElementById('mrpspOldBillFilter')?.value || 'ALL';
-
-  const rows = (window._mrpspOldBillsList || []).filter(b => {
-    if (filter === 'REFUNDABLE' && !(b._left > 0.009 && !b._isNonRef)) return false;
-    if (filter === 'HAS_ADJUSTMENT' && !(b._adjAdded > 0 || b.hasRefundAdjustment)) return false;
-    if (filter === 'FULLY_REFUNDED' && !(b._left <= 0.009 && b._refunded > 0)) return false;
-    if (filter === 'NON_REFUNDABLE' && !b._isNonRef) return false;
-
-    if (!q) return true;
-    return [b.studentName, b.studentEmail, b.billNo, b.paymentId, b.desc, b.key]
-      .join(' ')
-      .toLowerCase()
-      .includes(q);
-  });
-
-  if (!rows.length) {
-    wrap.innerHTML = '<p class="pay-muted" style="padding:12px;">No matching bills found.</p>';
-    return;
-  }
-
-  wrap.innerHTML =
-    `<table>
-      <thead>
-        <tr>
-          <th>Date</th>
-          <th>Student</th>
-          <th>Bill / ID</th>
-          <th style="text-align:right">Orig. Paid</th>
-          <th style="text-align:right">Adj. (Non-Ref)</th>
-          <th style="text-align:right">Refunded</th>
-          <th style="text-align:right">Left Ref.</th>
-          <th>Status</th>
-          <th style="text-align:center">Action</th>
-        </tr>
-      </thead>
-      <tbody>` +
-    rows
-      .map(b => {
-        const dt = b.timestamp ? new Date(b.timestamp).toLocaleDateString('en-IN') : '-';
-        const statusCls =
-          b._isNonRef ? 'bad' : b._left > 0.009 ? 'ok' : 'warn';
-        const statusLabel = b._isNonRef
-          ? 'NON-REFUNDABLE'
-          : b._left <= 0.009
-          ? 'EXHAUSTED'
-          : (b.status || 'Approved');
-
-        return `<tr>
-          <td>${mrpspEscPay(dt)}</td>
-          <td><b>${mrpspEscPay(b.studentName || b.studentEmail || '-')}</b></td>
-          <td><code>${mrpspEscPay(b.billNo || b.paymentId || b.key)}</code></td>
-          <td style="text-align:right">₹${b._origBase.toFixed(2)}</td>
-          <td style="text-align:right; color:#92400e;">₹${b._adjAdded.toFixed(2)}</td>
-          <td style="text-align:right; color:#b91c1c;">₹${b._refunded.toFixed(2)}</td>
-          <td style="text-align:right; font-weight:800; color:#065f46;">₹${b._left.toFixed(2)}</td>
-          <td><span class="pay-chip ${statusCls}">${mrpspEscPay(statusLabel)}</span></td>
-          <td style="text-align:center; white-space:nowrap;">
-            <button type="button" class="warning" style="padding:5px 10px; font-size:11px;" onclick="window.mrpspOpenOldBillModal('${b.key}')">
-              <i class="fas fa-pen"></i> Check / Modify
-            </button>
-          </td>
-        </tr>`;
-      })
-      .join('') +
-    `</tbody></table>`;
-};
-
-// 3. Open edit modal for a specific old bill
-window.mrpspOpenOldBillModal = function (billKey) {
-  const b = window._mrpspOldBillsCache?.[billKey];
-  if (!b) return alert('Bill not found.');
-
-  document.getElementById('obEditKey').value = billKey;
-  document.getElementById('obEditAmount').value = b._total.toFixed(2);
-  document.getElementById('obEditAdjAdded').value = b._adjAdded.toFixed(2);
-  document.getElementById('obEditRefunded').value = b._refunded.toFixed(2);
-  document.getElementById('obEditStatus').value = b.status || 'Approved';
-  document.getElementById('obEditDesc').value = b.desc || '';
-  document.getElementById('obEditNonRefundable').checked = Boolean(b._isNonRef);
-  document.getElementById('obEditReason').value = '';
-
-  const auditCount = Array.isArray(b.auditHistory) ? b.auditHistory.length : 0;
-  document.getElementById('obEditMeta').innerHTML =
-    `<b>Bill Key:</b> <code>${mrpspEscPay(billKey)}</code> &nbsp;|&nbsp; ` +
-    `<b>Student:</b> ${mrpspEscPay(b.studentName || b.studentEmail || '-')}<br>` +
-    `<b>Prior Edits:</b> ${auditCount}`;
-
-  window.mrpspPreviewOldBillCalc();
-  document.getElementById('mrpspOldBillEditModal')?.classList.remove('hidden');
-};
-
-window.mrpspCloseOldBillModal = function () {
-  document.getElementById('mrpspOldBillEditModal')?.classList.add('hidden');
-};
-
-// 4. Live recalculation preview inside the modal
-window.mrpspPreviewOldBillCalc = function () {
-  const box = document.getElementById('obEditCalcBox');
-  if (!box) return;
-
-  const total = Number(document.getElementById('obEditAmount')?.value || 0);
-  const adjAdded = Number(document.getElementById('obEditAdjAdded')?.value || 0);
-  const refunded = Number(document.getElementById('obEditRefunded')?.value || 0);
-  const locked = Boolean(document.getElementById('obEditNonRefundable')?.checked);
-
-  const origBase = Math.max(0, total - adjAdded);
-  const left = locked ? 0 : Math.max(0, origBase - refunded);
-
-  box.innerHTML =
-    `Original Refundable Base: ₹${origBase.toFixed(2)} &nbsp;|&nbsp; ` +
-    `Remaining Refundable: ₹${left.toFixed(2)} &nbsp;|&nbsp; ` +
-    `Refund Dropdown: ${locked || left <= 0.009 ? 'HIDDEN' : 'VISIBLE'}`;
-};
-
-// 5. Save modified old bill with mandatory audit trail
-window.mrpspSaveOldBillChanges = async function () {
-  if (!window.isAdmin) return alert('Administrator access required.');
-
-  const key = document.getElementById('obEditKey')?.value;
-  const reason = (document.getElementById('obEditReason')?.value || '').trim();
-  if (!key) return alert('Invalid bill key.');
-  if (!reason) return alert('Please enter a mandatory reason for modifying this bill.');
-
-  const total = Number(document.getElementById('obEditAmount')?.value || 0);
-  const adjAdded = Number(document.getElementById('obEditAdjAdded')?.value || 0);
-  const refunded = Number(document.getElementById('obEditRefunded')?.value || 0);
-  const status = document.getElementById('obEditStatus')?.value || 'Approved';
-  const desc = (document.getElementById('obEditDesc')?.value || '').trim();
-  const locked = Boolean(document.getElementById('obEditNonRefundable')?.checked);
-
-  if (total < 0 || adjAdded < 0 || refunded < 0) {
-    return alert('Amounts cannot be negative.');
-  }
-
-  const origBase = Math.max(0, Number((total - adjAdded).toFixed(2)));
-  const remaining = locked ? 0 : Math.max(0, Number((origBase - refunded).toFixed(2)));
-
-  try {
-    const billRef = projectAwareRef(`finance/${key}`);
-    const snap = await get(billRef);
-    if (!snap.exists()) return alert('Bill no longer exists in database.');
-    const before = snap.val() || {};
-
-    const prevAudit = Array.isArray(before.auditHistory) ? before.auditHistory : [];
-    const auditEntry = {
-      at: Date.now(),
-      by: auth.currentUser?.email || 'Admin',
-      reason,
-      before: {
-        amount: Number(before.amount || 0),
-        refundAdjustmentAdded: Number(before.refundAdjustmentAdded || 0),
-        refundedAmount: Number(before.refundedAmount || 0),
-        nonRefundable: Boolean(before.nonRefundable),
-        status: before.status || 'Approved'
-      },
-      after: {
-        amount: total,
-        refundAdjustmentAdded: adjAdded,
-        refundedAmount: refunded,
-        remainingRefundable: remaining,
-        nonRefundable: locked,
-        status
-      }
-    };
-
-    await update(billRef, {
-      amount: total,
-      originalPaidAmount: origBase,
-      refundAdjustmentAdded: adjAdded,
-      refundedAmount: refunded,
-      remainingRefundable: remaining,
-      hasRefundAdjustment: adjAdded > 0 || Boolean(before.hasRefundAdjustment),
-      nonRefundable: locked,
-      refundable: !locked && remaining > 0.009,
-      status,
-      desc,
-      lastModifiedAt: Date.now(),
-      lastModifiedBy: auth.currentUser?.email || 'Admin',
-      auditHistory: [...prevAudit, auditEntry]
-    });
-
-    window.mrpspCloseOldBillModal();
-    alert('✅ Old bill updated and logged in audit history.');
-    await window.mrpspLoadOldBillsAudit();
-    if (typeof window.mrpspPopulateRefundBillDropdown === 'function') {
-      await window.mrpspPopulateRefundBillDropdown();
-    }
-  } catch (err) {
-    console.error('mrpspSaveOldBillChanges error:', err);
-    alert('Could not update bill: ' + (err?.message || err));
-  }
-};
 window.mrpspExportPaymentsCsv = function () {
   const rows = window._mrpspAllPaymentRequests || [];
   if (!rows.length) return alert('No payment requests to export.');
