@@ -22324,12 +22324,41 @@ window.mrpspAdminMarkStudentRefund = async function(){
     const liveFinance=finSnap.exists()?finSnap.val():{};
     const liveRequests=reqSnap.exists()?reqSnap.val():{};
     const liveRefunds=refSnap.exists()?refSnap.val():{};
-    const bills=mrpspStudentUsers().flatMap(st=>mrpspBillApprovedPayments(st.uid).map(p=>({
-      ...p,studentUid:st.uid,studentName:mrpspName(st),
-      billNo:"MRPSP-RCPT-"+String(p.key).slice(-10).toUpperCase()
-    })));
-    const bill=bills.find(x=>x.key===billKey);
-    if(!bill)return alert("Selected bill is no longer available or is not approved. Refresh and select a current bill.");
+    // Rebuild the selectable bill list from the SAME fresh Firebase snapshots
+    // used for final validation. The previous code read mrpspPaymentCache here,
+    // which could be stale or use a different key set from the dropdown.
+    const liveRequestRows = Object.entries(liveRequests || {}).map(([key, value]) => ({
+      key, ...(value || {})
+    }));
+    const liveFinanceRows = Object.entries(liveFinance || {}).map(([key, value]) => ({
+      key, ...(value || {})
+    }));
+    const bills = mrpspStudentUsers().flatMap(st => {
+      const approvedRequests = liveRequestRows.filter(p =>
+        (p.createdBy === st.uid || p.studentUid === st.uid) &&
+        (String(p.status || "").toUpperCase() === "VERIFIED" || p.verified === true)
+      );
+      return approvedRequests.map(p => {
+        const linkedFinance = liveFinanceRows.find(f => f.paymentRequestKey === p.key);
+        const paidAmount = Number(linkedFinance?.amount ?? p.amount) || 0;
+        return {
+          ...p,
+          amount: paidAmount,
+          financeKey: linkedFinance?.key || p.creditEntryKey || "",
+          studentUid: st.uid,
+          studentName: mrpspName(st),
+          billNo: "MRPSP-RCPT-" + String(p.key).slice(-10).toUpperCase()
+        };
+      }).filter(p => p.amount > 0);
+    });
+    const bill = bills.find(x => String(x.key) === String(billKey));
+    if (!bill) {
+      console.warn("Refund bill lookup failed against fresh records", {
+        selectedBillKey: billKey,
+        freshApprovedBillKeys: bills.map(x => x.key)
+      });
+      return alert("This bill could not be matched with the latest approved payment records. The bill list has been refreshed. Please select it again.");
+    }
     const student=mrpspStudentUsers().find(x=>x.uid===bill.studentUid);
     if(!student)return alert("The bill's student account could not be found.");
     const billAmount=Number(bill.amount)||0;
