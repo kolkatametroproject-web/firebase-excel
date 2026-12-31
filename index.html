@@ -4810,6 +4810,61 @@ const _baseTogglePaymentMode = window.togglePaymentMode;
      marked NON-REFUNDABLE in Verified Payment History, and excluded
      from the refund bill dropdown.
 ===================================================================== */
+  window.togglePaymentMode = function (mode) {
+  const allowed = [
+    'student', 'studentwise', 'previous', 'dues', 'bill', 'breakup',
+    'refund', 'verify', 'qr', 'requestall', 'cancelcredits',
+    'history', 'closeupAdmin', 'closeupUser'
+  ];
+  if (!allowed.includes(mode)) mode = 'student';
+  if (['verify', 'qr', 'previous', 'breakup', 'requestall', 'cancelcredits', 'closeupAdmin'].includes(mode) && !window.isAdmin) {
+    alert('Administrator access required.');
+    mode = 'dues';
+  }
+  allowed.forEach(name => {
+    const panel = document.getElementById(`paymentMode-${name}`);
+    if (panel) panel.classList.toggle('hidden', name !== mode);
+  });
+  const buttons = {
+    student: 'btnPaymentStudent',
+    studentwise: 'btnPaymentStudentWise',
+    previous: 'btnPaymentPrevious',
+    dues: 'btnPaymentDues',
+    bill: 'btnPaymentBill',
+    breakup: 'btnPaymentBreakup',
+    refund: 'btnPaymentRefund',
+    verify: 'btnPaymentVerify',
+    qr: 'btnPaymentQr',
+    requestall: 'btnPaymentRequestAll',
+    cancelcredits: 'btnPaymentCancelCredits',
+    history: 'btnPaymentHistory',
+    closeupAdmin: 'btnPaymentCloseupAdmin',
+    closeupUser: 'btnPaymentCloseupUser'
+  };
+  Object.entries(buttons).forEach(([name, id]) => {
+    const button = document.getElementById(id);
+    if (!button) return;
+    button.classList.toggle('active', name === mode);
+    button.style.outline = name === mode ? '2px solid var(--metro-gold)' : '';
+  });
+
+  if (mode === 'verify') window.mrpspLoadPaymentReviewQueue?.();
+  if (mode === 'cancelcredits') window.mrpspLoadCancelablePaymentCredits?.();
+  if (mode === 'history') window.mrpspLoadMyPayments?.();
+  if (mode === 'closeupAdmin') {
+    window.mrpspCuInitSigPad?.('cuAdminSigCanvas');
+    window.mrpspCuLoadStudents?.();
+    window.mrpspCuLoadAdminList?.();
+  }
+  if (mode === 'closeupUser') window.mrpspCuLoadUserList?.();
+  if (['studentwise', 'previous', 'dues', 'bill', 'breakup', 'refund'].includes(mode)) {
+    window.mrpspLoadMemberPaymentDashboard?.(mode);
+  }
+  if (mode === 'refund') {
+    window.mrpspPopulateRefundBillDropdown?.();
+    if (window.isAdmin) window.mrpspLoadOldBillsAudit?.();
+  }
+};
 
 window._mrpspRefundBillsCache = {};
 window._mrpspOldBillsCache = {};
@@ -27189,27 +27244,107 @@ window.fmPurgeTimer = setInterval(() => { if ((window.isAdmin || isRolePH()) && 
 window.fmProEngineVersion = FM_ENGINE_VERSION;
 document.addEventListener("click", (e) => { if (e.target.closest("#btnFundWorkflow")) setTimeout(() => window.fmLoadDashboard(), 60); });
 </script>
-  <script>
-// Final override: ensures Admin Close-Up button shows and Close buttons always work
+<script>
+// Final override: ensures Admin Close-Up button shows, Close buttons work,
+// and the Refund tab auto-loads the bill dropdown + Old Bills Audit table
 (function () {
   function forceAdminCloseupBtn() {
     var verifyBtn = document.getElementById('btnPaymentVerify');
     var closeupBtn = document.getElementById('btnPaymentCloseupAdmin');
     if (!closeupBtn) return;
-    var isAdminVisible = (window.isAdmin === true) || (verifyBtn && !verifyBtn.classList.contains('hidden'));
+    var isAdminVisible =
+      window.isAdmin === true ||
+      (verifyBtn && !verifyBtn.classList.contains('hidden'));
     if (isAdminVisible) {
       closeupBtn.classList.remove('hidden');
       closeupBtn.style.display = 'inline-flex';
     }
   }
 
+  function patchPaymentToggle() {
+    if (typeof window.togglePaymentMode !== 'function' || window.togglePaymentMode._cuPatched) return;
+    var orig = window.togglePaymentMode;
+    window.togglePaymentMode = function (mode) {
+      var extra = ['history', 'closeupAdmin', 'closeupUser'];
+      var allBtns = {
+        student: 'btnPaymentStudent',
+        studentwise: 'btnPaymentStudentWise',
+        previous: 'btnPaymentPrevious',
+        dues: 'btnPaymentDues',
+        bill: 'btnPaymentBill',
+        breakup: 'btnPaymentBreakup',
+        refund: 'btnPaymentRefund',
+        verify: 'btnPaymentVerify',
+        qr: 'btnPaymentQr',
+        requestall: 'btnPaymentRequestAll',
+        cancelcredits: 'btnPaymentCancelCredits',
+        history: 'btnPaymentHistory',
+        closeupAdmin: 'btnPaymentCloseupAdmin',
+        closeupUser: 'btnPaymentCloseupUser'
+      };
+
+      forceAdminCloseupBtn();
+
+      if (extra.includes(mode)) {
+        if (mode === 'closeupAdmin' && !window.isAdmin) {
+          alert('Administrator access required.');
+          return window.togglePaymentMode('closeupUser');
+        }
+        Object.keys(allBtns).forEach(function (m) {
+          var panel = document.getElementById('paymentMode-' + m);
+          var btn = document.getElementById(allBtns[m]);
+          if (panel) panel.classList.toggle('hidden', m !== mode);
+          if (btn) btn.classList.toggle('active', m === mode);
+        });
+        if (mode === 'history' && typeof window.mrpspLoadMyPayments === 'function') {
+          window.mrpspLoadMyPayments();
+        }
+        if (mode === 'closeupAdmin') {
+          if (typeof window.mrpspCuInitSigPad === 'function') window.mrpspCuInitSigPad('cuAdminSigCanvas');
+          if (typeof window.mrpspCuLoadStudents === 'function') window.mrpspCuLoadStudents();
+          if (typeof window.mrpspCuLoadAdminList === 'function') window.mrpspCuLoadAdminList();
+        }
+        if (mode === 'closeupUser' && typeof window.mrpspCuLoadUserList === 'function') {
+          window.mrpspCuLoadUserList();
+        }
+        return;
+      }
+
+      extra.forEach(function (m) {
+        var panel = document.getElementById('paymentMode-' + m);
+        var btn = document.getElementById(allBtns[m]);
+        if (panel) panel.classList.add('hidden');
+        if (btn) btn.classList.remove('active');
+      });
+
+      orig(mode);
+
+      if (mode === 'refund') {
+        if (typeof window.mrpspPopulateRefundBillDropdown === 'function') {
+          window.mrpspPopulateRefundBillDropdown();
+        }
+        if (window.isAdmin && typeof window.mrpspLoadOldBillsAudit === 'function') {
+          window.mrpspLoadOldBillsAudit();
+        }
+      }
+    };
+    window.togglePaymentMode._cuPatched = true;
+  }
+
   // Re-check every second while on the page and whenever Member Payment is clicked
-  setInterval(forceAdminCloseupBtn, 1000);
+  setInterval(function () {
+    forceAdminCloseupBtn();
+    patchPaymentToggle();
+  }, 1000);
+
   document.addEventListener('click', function (e) {
     var btn = e.target.closest('button');
     if (!btn) return;
     if (btn.id === 'btnPayment') {
-      setTimeout(forceAdminCloseupBtn, 150);
+      setTimeout(function () {
+        forceAdminCloseupBtn();
+        patchPaymentToggle();
+      }, 150);
     }
     // Always close the PDF preview modal when its Close button is clicked
     if (btn.closest('#cuPdfPreviewModal') && btn.classList.contains('danger')) {
