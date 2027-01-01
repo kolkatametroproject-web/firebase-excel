@@ -28737,14 +28737,15 @@ window.mrpspCuCancelAllPrevious = async function () {
     "heerok@metro.project",
     "sujoy@metro.project",
     "hodee@metro.project",
-    "hodcseaiml@metro.project",
     "dsen@metro.project",
+    "hodcseaiml@metro.project",
     "hodeee@metro.project",
     "arijita@metro.project"
   ]);
 
   let _masterModel = null;
   let _syncPromise = null;
+  let _isPatching = false;
 
   function esc(v) {
     return String(v ?? "").replace(/[&<>"']/g, s => ({
@@ -28757,6 +28758,14 @@ window.mrpspCuCancelAllPrevious = async function () {
       minimumFractionDigits: 2,
       maximumFractionDigits: 2
     });
+  }
+
+  function normName(s) {
+    return String(s || "")
+      .replace(/\(project head\)/gi, "")
+      .replace(/\s+/g, " ")
+      .trim()
+      .toLowerCase();
   }
 
   function isActiveExemption(ex, now) {
@@ -28977,85 +28986,183 @@ window.mrpspCuCancelAllPrevious = async function () {
     return _syncPromise;
   }
 
-  // Only renders Due Breakup tab (leaves Student-wise View, Dues & Receipts, Bills, and Refunds UI untouched)
+  // 1. Render Due Breakup cleanly (no flicker)
   function renderDueBreakupOnly(m) {
-    const sumEl = document.getElementById("mrpspDueCalculationSummary");
-    const listEl = document.getElementById("mrpspExemptContributionList");
-    const tblEl = document.getElementById("mrpspDueBreakupTable");
-    const selEl = document.getElementById("mrpspExemptStudent");
+    if (!m) return;
+    _isPatching = true;
+    try {
+      const sumEl = document.getElementById("mrpspDueCalculationSummary");
+      const listEl = document.getElementById("mrpspExemptContributionList");
+      const tblEl = document.getElementById("mrpspDueBreakupTable");
+      const selEl = document.getElementById("mrpspExemptStudent");
 
-    if (selEl) {
-      const prevVal = selEl.value;
-      selEl.innerHTML =
-        '<option value="">Select student</option>' +
-        m.students.map(s => `<option value="${s.uid}">${esc(s.displayName)}</option>`).join("");
-      if (prevVal) selEl.value = prevVal;
-    }
+      if (selEl) {
+        const prevVal = selEl.value;
+        selEl.innerHTML =
+          '<option value="">Select student</option>' +
+          m.students.map(s => `<option value="${s.uid}">${esc(s.displayName)}</option>`).join("");
+        if (prevVal) selEl.value = prevVal;
+      }
 
-    if (sumEl) {
-      sumEl.innerHTML = `
-        <div class="pay-stat"><small>Approved purchase &amp; expense total</small><b>₹${fmt(m.assetTotal)}</b></div>
-        <div class="pay-stat"><small>Fixed dues of active exemption members</small><b>₹${fmt(m.exemptionTotal)}</b></div>
-        <div class="pay-stat"><small>Remaining amount shared dynamically</small><b>₹${fmt(m.remainingDynamic)}</b></div>
-        <div class="pay-stat"><small>Members sharing dynamic amount</small><b>${m.liableCount}</b></div>
-        <div class="pay-stat"><small>Current dynamic due per member</small><b>₹${fmt(m.perStudent)}</b></div>
-      `;
-    }
+      if (sumEl) {
+        sumEl.innerHTML = `
+          <div class="pay-stat"><small>Approved purchase &amp; expense total</small><b>₹${fmt(m.assetTotal)}</b></div>
+          <div class="pay-stat"><small>Fixed dues of active exemption members</small><b>₹${fmt(m.exemptionTotal)}</b></div>
+          <div class="pay-stat"><small>Remaining amount shared dynamically</small><b>₹${fmt(m.remainingDynamic)}</b></div>
+          <div class="pay-stat"><small>Members sharing dynamic amount</small><b>${m.liableCount}</b></div>
+          <div class="pay-stat"><small>Current dynamic due per member</small><b>₹${fmt(m.perStudent)}</b></div>
+        `;
+      }
 
-    if (listEl) {
-      const resetBtn = window.isAdmin
-        ? `<button type="button" class="danger" style="padding:6px 12px;font-size:11px;" onclick="window.mrpspResetAllFixedDues()"><i class="fas fa-rotate-left"></i> RESET ALL FIXED DUES</button>`
-        : "";
-      listEl.innerHTML = !m.exemptions.length
-        ? `<div class="pay-stat" style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
-             <div><small>Currently Present Fixed Dues (0)</small><p class="pay-muted" style="margin:6px 0 0;">All ${m.liableCount} payable members are on Dynamic Share.</p></div>
-             ${resetBtn}
-           </div>`
-        : `<div style="border:1px solid #fde68a;border-radius:12px;background:#fffbeb;padding:14px;">
-             <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
-               <strong style="color:#92400e;">Currently Present Fixed Dues (${m.exemptions.length})</strong>
-               <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
-                 <span class="pay-chip warn">Total Fixed: ₹${fmt(m.exemptionTotal)}</span>
-                 ${resetBtn}
+      if (listEl) {
+        const resetBtn = window.isAdmin
+          ? `<button type="button" class="danger" style="padding:6px 12px;font-size:11px;" onclick="window.mrpspResetAllFixedDues()"><i class="fas fa-rotate-left"></i> RESET ALL FIXED DUES</button>`
+          : "";
+        listEl.innerHTML = !m.exemptions.length
+          ? `<div class="pay-stat" style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
+               <div><small>Currently Present Fixed Dues (0)</small><p class="pay-muted" style="margin:6px 0 0;">All ${m.liableCount} payable members are on Dynamic Share.</p></div>
+               ${resetBtn}
+             </div>`
+          : `<div style="border:1px solid #fde68a;border-radius:12px;background:#fffbeb;padding:14px;">
+               <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
+                 <strong style="color:#92400e;">Currently Present Fixed Dues (${m.exemptions.length})</strong>
+                 <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+                   <span class="pay-chip warn">Total Fixed: ₹${fmt(m.exemptionTotal)}</span>
+                   ${resetBtn}
+                 </div>
                </div>
-             </div>
-             <div class="pay-table-wrap" style="background:#fff;">
-               <table>
-                 <thead><tr><th>MEMBER</th><th>FIXED AMOUNT</th><th>PERIOD</th><th>REASON</th>${window.isAdmin ? '<th style="text-align:center;">ACTION</th>' : ""}</tr></thead>
-                 <tbody>
-                   ${m.exemptions.map(ex => `
-                     <tr>
-                       <td><b>${esc(ex.studentName || ex.studentUid)}</b></td>
-                       <td><b>₹${fmt(ex.amount ?? ex.fixedAmount)}</b></td>
-                       <td>${esc(ex.periodStartDate || ex.startDate || "-")} to ${esc(ex.periodEndDate || ex.endDate || "-")}</td>
-                       <td>${esc(ex.reason || "-")}</td>
-                       ${window.isAdmin ? `<td style="text-align:center;"><button type="button" class="danger" style="padding:6px 12px;font-size:11px;" onclick="window.mrpspDeleteExemptContribution('${ex.key}','${esc(ex.studentName || "").replace(/'/g, "\\'")}')"><i class="fas fa-trash"></i> DELETE</button></td>` : ""}
-                     </tr>`).join("")}
-                 </tbody>
-               </table>
-             </div>
-           </div>`;
-    }
+               <div class="pay-table-wrap" style="background:#fff;">
+                 <table>
+                   <thead><tr><th>MEMBER</th><th>FIXED AMOUNT</th><th>PERIOD</th><th>REASON</th>${window.isAdmin ? '<th style="text-align:center;">ACTION</th>' : ""}</tr></thead>
+                   <tbody>
+                     ${m.exemptions.map(ex => `
+                       <tr>
+                         <td><b>${esc(ex.studentName || ex.studentUid)}</b></td>
+                         <td><b>₹${fmt(ex.amount ?? ex.fixedAmount)}</b></td>
+                         <td>${esc(ex.periodStartDate || ex.startDate || "-")} to ${esc(ex.periodEndDate || ex.endDate || "-")}</td>
+                         <td>${esc(ex.reason || "-")}</td>
+                         ${window.isAdmin ? `<td style="text-align:center;"><button type="button" class="danger" style="padding:6px 12px;font-size:11px;" onclick="window.mrpspDeleteExemptContribution('${ex.key}','${esc(ex.studentName || "").replace(/'/g, "\\'")}')"><i class="fas fa-trash"></i> DELETE</button></td>` : ""}
+                       </tr>`).join("")}
+                   </tbody>
+                 </table>
+               </div>
+             </div>`;
+      }
 
-    if (tblEl) {
-      tblEl.innerHTML = `
-        <table>
-          <thead><tr><th>MEMBER</th><th>CURRENT DUES</th><th>VERIFIED PAID</th><th>REFUND</th><th>OUTSTANDING / CREDIT</th><th>CALCULATION</th></tr></thead>
-          <tbody>
-            ${m.rows.map(r => `
-              <tr>
-                <td>${esc(r.displayName)}</td>
-                <td><b>₹${fmt(r.due)}</b></td>
-                <td>₹${fmt(r.paid)}</td>
-                <td>₹${fmt(r.refundedTotal)}</td>
-                <td style="font-weight:700;color:${r.balance <= 0 ? "#166534" : "#b45309"};">
-                  ${r.balance < 0 ? `-₹${fmt(-r.balance)} (Credit)` : `₹${fmt(r.balance)}`}
-                </td>
-                <td><span class="pay-chip ${r.exempt ? "warn" : "ok"}">${r.exempt ? "FIXED FOR PERIOD" : "DYNAMIC SHARE"}</span></td>
-              </tr>`).join("")}
-          </tbody>
-        </table>`;
+      if (tblEl) {
+        tblEl.innerHTML = `
+          <table>
+            <thead><tr><th>MEMBER</th><th>CURRENT DUES</th><th>VERIFIED PAID</th><th>REFUND</th><th>OUTSTANDING / CREDIT</th><th>CALCULATION</th></tr></thead>
+            <tbody>
+              ${m.rows.map(r => `
+                <tr>
+                  <td>${esc(r.displayName)}</td>
+                  <td><b>₹${fmt(r.due)}</b></td>
+                  <td>₹${fmt(r.paid)}</td>
+                  <td>₹${fmt(r.refundedTotal)}</td>
+                  <td style="font-weight:700;color:${r.balance <= 0 ? "#166534" : "#b45309"};">
+                    ${r.balance < 0 ? `-₹${fmt(-r.balance)} (Credit)` : `₹${fmt(r.balance)}`}
+                  </td>
+                  <td><span class="pay-chip ${r.exempt ? "warn" : "ok"}">${r.exempt ? "FIXED FOR PERIOD" : "DYNAMIC SHARE"}</span></td>
+                </tr>`).join("")}
+            </tbody>
+          </table>`;
+      }
+    } finally {
+      _isPatching = false;
     }
+  }
+
+  // 2. Patch Student-wise View numbers IN-PLACE (keeps VIEW / DELETE BILLS untouched)
+  function patchStudentWiseInPlace(m) {
+    if (!m) return;
+    _isPatching = true;
+    try {
+      const sumEl = document.getElementById("mrpspStudentWiseSummary");
+      if (sumEl) {
+        const cards = sumEl.querySelectorAll(".pay-stat");
+        if (cards.length >= 4) {
+          const vals = [`₹${fmt(m.assetTotal)}`, `₹${fmt(m.exemptionTotal)}`, `₹${fmt(m.perStudent)}`, String(m.liableCount)];
+          vals.forEach((v, i) => {
+            const b = cards[i].querySelector("b");
+            if (b && b.textContent !== v) b.textContent = v;
+          });
+        }
+      }
+
+      const tblEl = document.getElementById("mrpspStudentWiseTable");
+      if (tblEl) {
+        const byName = new Map(m.rows.map(r => [normName(r.name), r]));
+        tblEl.querySelectorAll("tbody tr").forEach(tr => {
+          const tds = tr.querySelectorAll("td");
+          if (tds.length < 6) return;
+          const row = byName.get(normName(tds[0].textContent));
+          if (!row) return;
+
+          tds[1].textContent = `₹${fmt(row.due)}`;
+          tds[2].textContent = `₹${fmt(row.paid)}`;
+          tds[3].textContent = `₹${fmt(row.refundedTotal)}`;
+          tds[4].innerHTML = `<span style="font-weight:700;color:${row.balance <= 0 ? "#166534" : "#b45309"};">${row.balance < 0 ? `₹${fmt(-row.balance)} credit` : `₹${fmt(row.balance)} due`}</span>`;
+          tds[5].innerHTML = `<span class="pay-chip ${row.exempt ? "warn" : "ok"}">${row.exempt ? "FIXED" : "DYNAMIC"}</span>`;
+          // tds[6] (VIEW / DELETE BILLS) is intentionally NOT touched!
+        });
+      }
+    } finally {
+      _isPatching = false;
+    }
+  }
+
+  // 3. Patch Dues & Receipts summary cards IN-PLACE (keeps all receipts, refund tables & buttons untouched)
+  function patchDuesStatementInPlace(m) {
+    if (!m) return;
+    const stmtEl = document.getElementById("mrpspDuesStatement");
+    if (!stmtEl) return;
+
+    const picker = document.getElementById("mrpspDuesStudentPicker");
+    const targetUid = (window.isAdmin && picker && picker.value) ? picker.value : (window.auth?.currentUser?.uid || "");
+    const row = m.rows.find(r => r.uid === targetUid);
+    if (!row) return;
+
+    _isPatching = true;
+    try {
+      stmtEl.querySelectorAll(".pay-stat").forEach(card => {
+        const label = (card.querySelector("small")?.textContent || "").trim().toLowerCase();
+        const b = card.querySelector("b");
+        if (!b) return;
+
+        if (label === "dues" || label === "current dues") {
+          b.textContent = `₹${fmt(row.due)}`;
+        } else if (label.includes("admin-approved payment")) {
+          b.textContent = `₹${fmt(row.paid)}`;
+        } else if (label === "refund" || label === "refunds") {
+          b.textContent = `₹${fmt(row.refundedTotal)}`;
+        } else if (label.includes("carry forward") || label.includes("outstanding")) {
+          const sm = card.querySelector("small");
+          if (sm) sm.textContent = row.balance < 0 ? "Carry Forward (Credit)" : "Outstanding Due";
+          b.textContent = row.balance < 0 ? `-₹${fmt(-row.balance)}` : `₹${fmt(row.balance)}`;
+          b.style.color = row.balance <= 0 ? "#166534" : "#b45309";
+        } else if (label === "type") {
+          b.textContent = row.exempt ? "FIXED" : "DYNAMIC";
+        }
+      });
+    } finally {
+      _isPatching = false;
+    }
+  }
+
+  function installObservers() {
+    const watch = (id, fn) => {
+      const el = document.getElementById(id);
+      if (!el || el.__mrpspObserved) return;
+      el.__mrpspObserved = true;
+      new MutationObserver(() => {
+        if (_isPatching || !_masterModel) return;
+        fn(_masterModel);
+      }).observe(el, { childList: true, subtree: true });
+    };
+    watch("mrpspStudentWiseSummary", patchStudentWiseInPlace);
+    watch("mrpspStudentWiseTable", patchStudentWiseInPlace);
+    watch("mrpspDuesStatement", patchDuesStatementInPlace);
   }
 
   async function addOrOverwriteExemption() {
@@ -29116,7 +29223,9 @@ window.mrpspCuCancelAllPrevious = async function () {
 
     const updated = await syncMaster(true);
     renderDueBreakupOnly(updated);
-    alert("Fixed dues saved.");
+    patchStudentWiseInPlace(updated);
+    patchDuesStatementInPlace(updated);
+    alert("Fixed dues saved & synced.");
   }
 
   async function deleteExemption(exemptionKey, memberName) {
@@ -29125,6 +29234,8 @@ window.mrpspCuCancelAllPrevious = async function () {
     await window.fmFirebase.remove(window.projectAwareRef(`memberPayment/exemptions/${exemptionKey}`));
     const updated = await syncMaster(true);
     renderDueBreakupOnly(updated);
+    patchStudentWiseInPlace(updated);
+    patchDuesStatementInPlace(updated);
   }
 
   async function resetAllFixedDues() {
@@ -29133,10 +29244,14 @@ window.mrpspCuCancelAllPrevious = async function () {
     await window.fmFirebase.remove(window.projectAwareRef("memberPayment/exemptions"));
     const updated = await syncMaster(true);
     renderDueBreakupOnly(updated);
+    patchStudentWiseInPlace(updated);
+    patchDuesStatementInPlace(updated);
     alert("All fixed dues cleared.");
   }
 
   function installMasterAuthority() {
+    installObservers();
+
     window.mrpspBuildDues = () => _masterModel || {
       students: [], rows: [], assetTotal: 0, exemptionTotal: 0,
       remainingDynamic: 0, exemptCount: 0, liableCount: 0, perStudent: 0,
@@ -29148,22 +29263,25 @@ window.mrpspCuCancelAllPrevious = async function () {
     window.mrpspDeleteExemptContribution = deleteExemption;
     window.mrpspResetAllFixedDues = resetAllFixedDues;
 
-    // Sync master numbers BEFORE your original dashboard renders its own UI
     if (!window.__mrpspMasterDashWrapped) {
       window.__mrpspMasterDashWrapped = true;
       const origDash = window.mrpspLoadMemberPaymentDashboard;
       window.mrpspLoadMemberPaymentDashboard = async function (mode) {
         const m = await syncMaster(true);
+        if (mode === "breakup") {
+          // Skip origDash on breakup to eliminate flickering completely
+          renderDueBreakupOnly(m);
+          return;
+        }
         if (typeof origDash === "function") {
           await origDash(mode);
         }
-        if (mode === "breakup") {
-          renderDueBreakupOnly(m);
-        }
+        if (mode === "studentwise") patchStudentWiseInPlace(m);
+        if (mode === "dues") patchDuesStatementInPlace(m);
       };
     }
 
-    console.log("✅ [MRPSP] Master Payment Authority active (original UI preserved).");
+    console.log("✅ [MRPSP] Master Payment Authority active (zero-flicker + in-place sync).");
   }
 
   if (document.readyState === "complete") {
