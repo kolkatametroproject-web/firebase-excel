@@ -5007,15 +5007,19 @@ window.mrpspPopulateRefundBillDropdown = async function () {
 //    marks NON-REFUNDABLE Refund Adjustment in history, excludes from refund list.
 // 1. Helper: calculate ONLY actively reserved refunds (excludes adjusted/released/completed/cancelled)
 window.mrpspGetReservedRefundAmount = function (refunds = []) {
+  // Reserve only while the student still has an active refund decision/payment
+  // pending. A Due Clear choice is an adjustment, not a cash refund reservation.
   return refunds
     .filter(r => {
       if (!r) return false;
       const st = String(r.status || '').toUpperCase();
-      if (['ADJUSTED_DUE_CLEAR', 'COMPLETED', 'CANCELLED', 'REJECTED'].includes(st)) return false;
-      if (r.releasedToPool === true) return false;
-      return ['PENDING', 'AWAITING_STUDENT_CHOICE', 'QR_UPLOADED'].includes(st);
+      if (r.releasedToPool === true || r.mode === 'DUE_CLEAR') return false;
+      return [
+        'PENDING', 'AWAITING_STUDENT_CHOICE', 'AWAITING_STUDENT_MODE',
+        'AWAITING_QR_UPLOAD', 'AWAITING_ADMIN_UTR', 'QR_UPLOADED'
+      ].includes(st);
     })
-    .reduce((sum, r) => sum + Number(r.amount || 0), 0);
+    .reduce((sum, r) => sum + Math.max(0, Number(r.amount || 0)), 0);
 };
 
 // 2. Final reusable email helper (uses personalEmail1 -> login email fallback)
@@ -22076,10 +22080,17 @@ function mrpspGetStudentWiseRefunds(refundsMap){
 }
 
 function mrpspComputeReservedRefunds(refundsMap, excludeKey = ""){
+  // A reserve exists only for an initiated refund that is still awaiting the
+  // student's choice or a Credit-to-Account transfer. Once the student chooses
+  // Due Clear, release it immediately even if Admin must later sync the ledger.
   return mrpspGetStudentWiseRefunds(refundsMap).reduce((sum, r) => {
     if (r.key === excludeKey) return sum;
-    if ((["AWAITING_STUDENT_MODE", "AWAITING_QR_UPLOAD", "AWAITING_ADMIN_UTR"].includes(r.status) || r.pendingFundLedgerSync) && !r.deductedFromFund) {
-      return sum + (Number(r.amount) || 0);
+    if (r.mode === "DUE_CLEAR" || r.releasedToPool === true) return sum;
+    const activeReservation = [
+      "AWAITING_STUDENT_MODE", "AWAITING_QR_UPLOAD", "AWAITING_ADMIN_UTR"
+    ].includes(String(r.status || "").toUpperCase());
+    if (activeReservation && !r.deductedFromFund) {
+      return sum + Math.max(0, Number(r.amount) || 0);
     }
     return sum;
   }, 0);
@@ -22462,7 +22473,9 @@ window.mrpspStudentSelectRefundMode = async function(refundKey, mode){
           closedBy: auth.currentUser.email || auth.currentUser.uid,
           financeEntryKey,
           deductedFromFund,
-          pendingFundLedgerSync: !deductedFromFund
+          pendingFundLedgerSync: !deductedFromFund,
+          releasedToPool: true,
+          reservationReleasedAt: now
         });
       } catch (updateErr) {
         if (financeEntryKey) {
@@ -22644,7 +22657,7 @@ function mrpspRenderRefunds(){
     if (summaryHost) {
       summaryHost.innerHTML = [
         ["Available Project Fund", mrpspMoney(fundInfo.available)],
-        ["Reserved for Open Refunds", mrpspMoney(reserved)],
+        ["Reserved for Active Refunds (until student choice / account transfer)", mrpspMoney(reserved)],
         ["Remaining Fund for New Refunds", mrpspMoney(usable)]
       ].map(([label, val]) => `<div class="pay-stat"><span class="pay-muted">${label}</span><b>${val}</b></div>`).join("");
     }
