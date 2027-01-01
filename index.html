@@ -6440,21 +6440,24 @@ window.toggleFundMode = () => {
     }
 };
 // The Universal Firebase Listener Wrapper
-window.safeOnValue = (refPath, callback) => {
-    onValue(refPath, (snap) => {
-        // LAYER 1: Stop if database node doesn't exist
-        if (!snap.exists()) {
-            console.warn("Syncing database: node empty...");
-            return;
-        }
-
-        // LAYER 2: Stop if the data itself is null
+window.safeOnValue = (refPath, callback, onErr) => {
+  return onValue(
+    refPath,
+    (snap) => {
+      try {
+        if (!snap.exists()) return;
         const data = snap.val();
         if (data === null || data === undefined) return;
-
-        // LAYER 3: Trigger your custom logic
         callback(data, snap.key);
-    });
+      } catch (err) {
+        console.error("safeOnValue callback error:", err);
+      }
+    },
+    (err) => {
+      console.error("Firebase listener error:", err);
+      if (typeof onErr === "function") onErr(err);
+    }
+  );
 };
 window.submitFund = async () => {
     if(!isAdmin) return alert("Admin Only");
@@ -29317,6 +29320,94 @@ window.mrpspCuCancelAllPrevious = async function () {
   } else {
     window.addEventListener("load", () => setTimeout(installMasterAuthority, 500));
   }
+})();
+</script>
+  <style id="mrpsp-global-stability-css">
+  /* Guarantee hidden overlays/modals can never stay dark or block clicks */
+  .modal-overlay.hidden,
+  .wf-modal.hidden,
+  .banned-overlay.hidden,
+  #printableReportContainer.hidden,
+  #scanSuccessOverlay.hidden {
+    display: none !important;
+    visibility: hidden !important;
+    pointer-events: none !important;
+    opacity: 0 !important;
+  }
+
+  /* Avoid GPU black-screen freezes on backdrop-filter overlays */
+  .modal-overlay,
+  .wf-modal,
+  #printableReportContainer {
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+  }
+</style>
+
+<script id="mrpsp-global-stability-js">
+(function () {
+  if (window.__mrpspStabilityPatchInstalled) return;
+  window.__mrpspStabilityPatchInstalled = true;
+
+  // 1. Emergency + standard overlay cleanup (never touches #bannedScreen)
+  window.mrpspCloseAllOverlays = function () {
+    const selectors = [
+      '.modal-overlay',
+      '.wf-modal',
+      '#printableReportContainer',
+      '#scanSuccessOverlay'
+    ];
+    document.querySelectorAll(selectors.join(',')).forEach((el) => {
+      if (el.id === 'bannedScreen') return;
+      el.classList.add('hidden');
+      el.style.display = '';
+    });
+    document.body.style.overflow = '';
+    // Stop any leaked camera tracks
+    ['window._cuFaceStream'].forEach(() => {
+      if (window._cuFaceStream) {
+        try { window._cuFaceStream.getTracks().forEach((t) => t.stop()); } catch (_) {}
+        window._cuFaceStream = null;
+      }
+    });
+  };
+
+  // Escape key always closes stuck popups/overlays
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') window.mrpspCloseAllOverlays();
+  });
+
+  // 2. Wrap switchTab so an error inside one tab's loader never kills navigation
+  function installSafeSwitchTab() {
+    if (typeof window.switchTab !== 'function' || window.switchTab.__safeWrapped) return;
+    const origSwitchTab = window.switchTab;
+    window.switchTab = function (tabName) {
+      // Clear any non-ban overlay that might have been left open
+      document.querySelectorAll('#scanSuccessOverlay, #printableReportContainer').forEach((el) => {
+        el.classList.add('hidden');
+      });
+      try {
+        return origSwitchTab.apply(this, arguments);
+      } catch (err) {
+        console.error('switchTab recovered from error in tab:', tabName, err);
+        // Fallback DOM switch so the user is never stuck
+        document.querySelectorAll('[id^="tab-"]').forEach((el) => {
+          el.classList.toggle('hidden', el.id !== 'tab-' + tabName);
+        });
+      }
+    };
+    window.switchTab.__safeWrapped = true;
+  }
+
+  // 3. Catch unhandled async Firebase / Promise rejections so popups never freeze
+  window.addEventListener('unhandledrejection', (event) => {
+    console.error('Recovered unhandled async error:', event.reason);
+  });
+
+  window.addEventListener('DOMContentLoaded', () => {
+    installSafeSwitchTab();
+    setTimeout(installSafeSwitchTab, 800);
+  });
 })();
 </script>
 </body>
