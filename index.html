@@ -24209,47 +24209,92 @@ window.mrpspDownloadPaidReceipt=function(requestKey){
     }
   };
 
-  window.mrpspAddExemptContribution=async function(){
-    if(!isAdmin||!auth.currentUser)return alert("Administrator access required.");
-    const uid=document.getElementById("mrpspExemptStudent")?.value;
-    const amount=Number(document.getElementById("mrpspExemptAmount")?.value);
-    const startDate=document.getElementById("mrpspExemptStartDate")?.value;
-    const endDate=document.getElementById("mrpspExemptEndDate")?.value;
-    const reason=(document.getElementById("mrpspExemptReason")?.value||"").trim();
-    const student=mrpspStudentUsers().find(s=>s.uid===uid);
-    if(!student)return alert("Select a student or Project Head.");
-    if(!Number.isFinite(amount)||amount<=0)return alert("Enter fixed dues greater than zero. Exemption does not mean zero dues.");
-    if(!startDate||!endDate)return alert("Select both exemption start date and end date.");
-    const startAt=new Date(startDate+"T00:00:00").getTime();
-    const endAt=new Date(endDate+"T23:59:59.999").getTime();
-    if(!Number.isFinite(startAt)||!Number.isFinite(endAt)||endAt<startAt)return alert("Exemption end date must be on or after the start date.");
-    if(endAt>startAt+25*24*60*60*1000-1)return alert("A fixed-dues period can run for a maximum of 25 calendar days from its start date. After day 25, the member automatically returns to dynamic dues.");
-    if(!reason)return alert("Reason is required.");
-    const model=mrpspBuildDues();
-    const existing=model.allExemptions||[];
-    const now=Date.now();
-    const current=existing.find(x=>x.studentUid===uid&&mrpspExemptionWindow(x,now)==="ACTIVE");
-    if(current)return alert("This member already has an active fixed-dues period. Cancel it or let it expire before creating another.");
-    const fixedAlready=model.exemptionTotal||0;
-    if(amount>Math.max(0,model.assetTotal-fixedAlready))return alert("This fixed amount exceeds the remaining asset purchase cost available for allocation.");
-    try{
-      await push(projectAwareRef(`${MRPSP_MEMBER_PAYMENT_PATH}/exemptions`),{
-        studentUid:uid,studentName:mrpspName(student),amount,reason,
-        status:"ACTIVE",periodStartDate:startDate,periodEndDate:endDate,
-        periodStartAt:startAt,periodEndAt:endAt,
-        createdAt:now,createdBy:auth.currentUser.uid,
-        createdByEmail:auth.currentUser.email||""
-      });
-      document.getElementById("mrpspExemptAmount").value="";
-      document.getElementById("mrpspExemptEndDate").value="";
-      document.getElementById("mrpspExemptReason").value="";
-      alert("Fixed dues period saved. This member will owe the entered amount during the selected period. Other payable members, including Project Head, share the remaining asset cost. After the end date, this member automatically returns to the dynamic due formula.");
-      await window.mrpspLoadMemberPaymentDashboard("breakup");
-    }catch(e){
-      console.error(e);
-      alert("Could not save fixed-dues period: "+(e.message||e));
+  window.mrpspAddExemptContribution = async function () {
+    if (!isAdmin || !auth.currentUser) return alert("Administrator access required.");
+    const uid = document.getElementById("mrpspExemptStudent")?.value;
+    const amount = Number(document.getElementById("mrpspExemptAmount")?.value);
+    const startDate = document.getElementById("mrpspExemptStartDate")?.value;
+    const endDate = document.getElementById("mrpspExemptEndDate")?.value;
+    const reason = (document.getElementById("mrpspExemptReason")?.value || "").trim();
+    const student = mrpspStudentUsers().find(s => s.uid === uid);
+
+    if (!student) return alert("Select a student or Project Head.");
+    if (!Number.isFinite(amount) || amount <= 0) return alert("Enter fixed dues greater than zero. Exemption does not mean zero dues.");
+    if (!startDate || !endDate) return alert("Select both exemption start date and end date.");
+
+    const startAt = new Date(startDate + "T00:00:00").getTime();
+    const endAt = new Date(endDate + "T23:59:59.999").getTime();
+    if (!Number.isFinite(startAt) || !Number.isFinite(endAt) || endAt < startAt) {
+        return alert("Exemption end date must be on or after the start date.");
     }
-  };
+    if (endAt > startAt + 25 * 24 * 60 * 60 * 1000 - 1) {
+        return alert("A fixed-dues period can run for a maximum of 25 calendar days from its start date. After day 25, the member automatically returns to dynamic dues.");
+    }
+    if (!reason) return alert("Reason is required.");
+
+    const model = mrpspBuildDues();
+    const existing = model.allExemptions || [];
+    const now = Date.now();
+
+    // Exclude this member's previous active fixed amount from the total before validating
+    const previousFixed = existing
+        .filter(x => x.studentUid === uid && mrpspExemptionWindow(x, now) === "ACTIVE")
+        .reduce((sum, x) => sum + Number(x.amount || 0), 0);
+    const fixedAlready = Math.max(0, (model.exemptionTotal || 0) - previousFixed);
+
+    if (amount > Math.max(0, model.assetTotal - fixedAlready)) {
+        return alert("This fixed amount exceeds the remaining asset purchase cost available for allocation.");
+    }
+
+    try {
+        // Always overwrite: delete any previous active exemption for this member
+        const exSnap = await get(projectAwareRef(`${MRPSP_MEMBER_PAYMENT_PATH}/exemptions`));
+        const removals = [];
+        let overwritten = false;
+
+        if (exSnap.exists()) {
+            exSnap.forEach(c => {
+                const val = c.val() || {};
+                if (val.studentUid === uid && mrpspExemptionWindow(val, now) === "ACTIVE") {
+                    overwritten = true;
+                    removals.push(remove(projectAwareRef(`${MRPSP_MEMBER_PAYMENT_PATH}/exemptions/${c.key}`)));
+                }
+            });
+        }
+        if (removals.length) await Promise.all(removals);
+
+        // Save the new fixed-dues period
+        await push(projectAwareRef(`${MRPSP_MEMBER_PAYMENT_PATH}/exemptions`), {
+            studentUid: uid,
+            studentName: mrpspName(student),
+            amount,
+            reason,
+            status: "ACTIVE",
+            periodStartDate: startDate,
+            periodEndDate: endDate,
+            periodStartAt: startAt,
+            periodEndAt: endAt,
+            overwrotePrevious: overwritten,
+            createdAt: now,
+            createdBy: auth.currentUser.uid,
+            createdByEmail: auth.currentUser.email || ""
+        });
+
+        document.getElementById("mrpspExemptAmount").value = "";
+        document.getElementById("mrpspExemptEndDate").value = "";
+        document.getElementById("mrpspExemptReason").value = "";
+
+        alert(
+            overwritten
+                ? "Previous fixed-dues period overwritten with the new amount and dates. Dynamic dues have been recalculated."
+                : "Fixed dues period saved. This member will owe the entered amount during the selected period. Other payable members, including Project Head, share the remaining asset cost. After the end date, this member automatically returns to the dynamic due formula."
+        );
+        await window.mrpspLoadMemberPaymentDashboard("breakup");
+    } catch (e) {
+        console.error(e);
+        alert("Could not save fixed-dues period: " + (e.message || e));
+    }
+};
 
   window.mrpspCancelDuesExemption=async function(exemptionKey){
     if(!isAdmin||!auth.currentUser)return alert("Administrator access required.");
