@@ -21493,6 +21493,96 @@ window.mrpspLoadMemberPaymentDashboard = async function (mode) {
    - Runs mrpspBuildDues() once and caches it as window.mrpspMasterDueModel
    - Forces every payment tab & tool to sync with Admin Due Breakup first
 ============================================================================ */
+  function mrpspBuildDues() {
+  const students = mrpspStudentUsers();
+  const studentUidSet = new Set(students.map(s => s.uid).filter(Boolean));
+  const finance = Object.entries(mrpspPaymentCache.finance || {}).map(([key, v]) => ({ key, ...v }));
+  const assetTotal = Number(
+    finance
+      .filter(x => x.type === "DEBIT" && x.status === "Approved" && (x.productName || String(x.desc || "").startsWith("Purchase:")))
+      .reduce((s, x) => s + (Number(x.amount) || 0), 0)
+      .toFixed(2)
+  );
+
+  const now = Date.now();
+  const allExemptions = Object.entries(mrpspPaymentCache.exemptions || {}).map(([key, v]) => ({ key, ...v }));
+
+  // Keep ONLY the latest ACTIVE, non-cancelled exemption per current payable member
+  const exemptByUid = new Map();
+  allExemptions.forEach(x => {
+    if (!x || !x.studentUid || !studentUidSet.has(x.studentUid)) return;
+    if (x.status === "CANCELLED" || x.cancelled === true || x.active === false) return;
+
+    const amt = Number(x.amount || 0);
+    if (!Number.isFinite(amt) || amt <= 0) return;
+
+    const isActive =
+      typeof mrpspExemptionWindow === "function"
+        ? mrpspExemptionWindow(x, now) === "ACTIVE"
+        : (!x.periodStartAt || now >= Number(x.periodStartAt)) &&
+          (!x.periodEndAt || now <= Number(x.periodEndAt));
+    if (!isActive) return;
+
+    const prev = exemptByUid.get(x.studentUid);
+    if (!prev || (Number(x.createdAt) || 0) >= (Number(prev.createdAt) || 0)) {
+      exemptByUid.set(x.studentUid, x);
+    }
+  });
+
+  const exemptions = Array.from(exemptByUid.values());
+  const exemptCount = exemptions.length;
+  const exemptionTotal = Number(exemptions.reduce((s, x) => s + (Number(x.amount) || 0), 0).toFixed(2));
+  const liableCount = Math.max(0, students.length - exemptCount);
+  const perStudent = liableCount > 0 ? Number((Math.max(0, assetTotal - exemptionTotal) / liableCount).toFixed(2)) : 0;
+
+  const requests = Object.entries(mrpspPaymentCache.requests || {}).map(([key, v]) => ({ key, ...v }));
+  const approvedPayments = {};
+  const requestByKey = new Map(requests.map(req => [req.key, req]));
+
+  finance.filter(x => x.source === "VERIFIED_MEMBER_PAYMENT" && x.status === "Approved").forEach(x => {
+    const linkedRequestKey = x.paymentRequestKey || x.requestKey || "";
+    if (linkedRequestKey && !requestByKey.has(linkedRequestKey)) return;
+    if (linkedRequestKey) {
+      const req = requestByKey.get(linkedRequestKey);
+      if (!(req?.type === "PROJECT_PAYMENT_VERIFICATION" && (req.status === "VERIFIED" || req.verified === true))) return;
+    }
+    if (x.studentUid) approvedPayments[x.studentUid] = (approvedPayments[x.studentUid] || 0) + (Number(x.amount) || 0);
+  });
+
+  requests.filter(x => x.type === "PROJECT_PAYMENT_VERIFICATION" && (x.status === "VERIFIED" || x.verified === true)).forEach(req => {
+    const linked = finance.find(x => (x.paymentRequestKey === req.key || x.requestKey === req.key));
+    if (linked && linked.status === "Approved" && !linked.studentUid && req.createdBy) {
+      approvedPayments[req.createdBy] = (approvedPayments[req.createdBy] || 0) + (Number(linked.amount || req.amount) || 0);
+    }
+  });
+
+  const refundedTotals = {};
+  const dueClearTotals = {};
+  const bankRefundTotals = {};
+  mrpspGetStudentWiseRefunds(mrpspPaymentCache.refunds || {}).forEach(r => {
+    if (r.status === "CLOSED" && r.studentUid && Number(r.amount) > 0) {
+      const amount = Number(r.amount) || 0;
+      refundedTotals[r.studentUid] = (refundedTotals[r.studentUid] || 0) + amount;
+      if (r.mode === "DUE_CLEAR") dueClearTotals[r.studentUid] = (dueClearTotals[r.studentUid] || 0) + amount;
+      else if (r.mode === "CREDIT_TO_ACCOUNT") bankRefundTotals[r.studentUid] = (bankRefundTotals[r.studentUid] || 0) + amount;
+    }
+  });
+
+  const rows = students.map(st => {
+    const paid = Number((approvedPayments[st.uid] || 0).toFixed(2));
+    const refundedTotal = Number((refundedTotals[st.uid] || 0).toFixed(2));
+    const fixedEx = exemptByUid.get(st.uid);
+    const exempt = Boolean(fixedEx);
+    const due = exempt ? Number(Number(fixedEx.amount || 0).toFixed(2)) : perStudent;
+    const dueClearRefund = Number((dueClearTotals[st.uid] || 0).toFixed(2));
+    const bankRefund = Number((bankRefundTotals[st.uid] || 0).toFixed(2));
+    const balance = Number((due - paid - dueClearRefund + bankRefund).toFixed(2));
+    return { ...st, exempt, exemption: fixedEx || null, due, paid, grossPaid: paid, refundedTotal, dueClearRefund, bankRefund, balance, overpaid: Math.max(0, -balance) };
+  });
+
+  return { students, rows, assetTotal, exemptionTotal, exemptCount, liableCount, perStudent, exemptions, allExemptions, finance };
+}
+window.mrpspBuildDues = mrpspBuildDues;
 window.mrpspMasterDueModel = null;
 
 window.mrpspSyncMasterDueBreakup = async function () {
