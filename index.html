@@ -5013,8 +5013,8 @@ window.mrpspStudentAdjustRefundToDue = async function (refundKey) {
     'Auto-adjust this refund into your existing Admin-approved payment?\n\n' +
     '• No new bill will be created.\n' +
     '• Your existing verified payment will increase by the adjusted amount.\n' +
-    '• Marked as NON-REFUNDABLE Refund Adjustment in payment history.\n' +
-    '• Excluded from future refund lists.'
+    '• The amount will NOT be reserved for refund and stays refundable to others.\n' +
+    '• An email confirmation will be sent to your registered email ID.'
   );
   if (!confirmAdj) return;
 
@@ -5048,29 +5048,31 @@ window.mrpspStudentAdjustRefundToDue = async function (refundKey) {
       return alert(`Only ₹${m.remaining.toFixed(2)} is refundable on this bill.`);
     }
 
-    const newRefundedTotal = Number((m.refunded + adjAmount).toFixed(2));
+    // Keep original refundedAmount unchanged so the amount is NOT reserved for refund
     const newAdjAdded = Number((m.adjAdded + adjAmount).toFixed(2));
     const newVerifiedAmount = Number((m.totalAmount + adjAmount).toFixed(2));
-    const newRemaining = Math.max(0, Number((m.origBase - newRefundedTotal).toFixed(2)));
+    const newRemaining = Math.max(0, Number((m.origBase - m.refunded).toFixed(2)));
 
     const prevHistory = Array.isArray(bill.refundAdjustments) ? bill.refundAdjustments : [];
     const newHistoryEntry = {
       refundKey,
       amount: adjAmount,
       type: 'REFUND_ADJUSTMENT',
-      nonRefundable: true,
-      note: `NON-REFUNDABLE — Refund Adjustment from ${refundKey}`,
+      nonRefundable: false,
+      note: `Refund Adjustment from ${refundKey} (released back to refundable pool)`,
       at: Date.now(),
       by: auth.currentUser.email || auth.currentUser.uid
     };
 
-    // Update existing Admin-approved payment (NO new bill pushed)
+    // Update existing Admin-approved payment without reserving/consuming its refundable balance
     await update(billRef, {
       amount: newVerifiedAmount,
       originalPaidAmount: m.origBase,
       refundAdjustmentAdded: newAdjAdded,
-      refundedAmount: newRefundedTotal,
-      remainingRefundable: newRemaining,
+      refundedAmount: m.refunded,          // NOT increased — remains refundable
+      remainingRefundable: newRemaining,   // stays available for future/other refunds
+      nonRefundable: false,
+      refundable: newRemaining > 0.009,
       hasRefundAdjustment: true,
       refundAdjustments: [...prevHistory, newHistoryEntry],
       lastRefundAt: Date.now(),
@@ -5086,16 +5088,29 @@ window.mrpspStudentAdjustRefundToDue = async function (refundKey) {
       appliedToBillKey: sourceBillKey,
       billAmountBefore: m.totalAmount,
       billAmountAfter: newVerifiedAmount,
-      sourceBillRefundedAfter: newRefundedTotal,
+      sourceBillRefundedAfter: m.refunded,
       sourceBillRemainingAfter: newRemaining,
-      nonRefundable: true
+      nonRefundable: false,
+      releasedToPool: true
     });
+
+    // Send confirmation email to the student's primary personal email (or login email fallback)
+    const u = (await get(projectAwareRef(`users/${refund.studentUid}`))).val() || {};
+    const to = u.personalEmail1 || u.email || refund.studentEmail;
+    if (to && typeof window.mrpspSendPaymentEmail === 'function') {
+      window.mrpspSendPaymentEmail(
+        to,
+        u.name || refund.studentName || 'Member',
+        'REFUND ADJUSTED — DUE CLEAR',
+        { amount: adjAmount, purpose: `Refund Adjustment (${sourceBillKey})`, paymentId: refundKey },
+        `Your refund of ₹${adjAmount.toFixed(2)} has been adjusted into your verified payment (₹${m.totalAmount.toFixed(2)} → ₹${newVerifiedAmount.toFixed(2)}).`
+      ).catch(console.warn);
+    }
 
     alert(
       `✅ Auto-adjustment complete!\n` +
       `• Verified payment increased: ₹${m.totalAmount.toFixed(2)} → ₹${newVerifiedAmount.toFixed(2)}\n` +
-      `• Refunded on original bill: ₹${newRefundedTotal.toFixed(2)} (₹${newRemaining.toFixed(2)} left)\n` +
-      `• Marked NON-REFUNDABLE Refund Adjustment in history.`
+      `• Refundable pool unchanged: ₹${newRemaining.toFixed(2)} remains available for refund.`
     );
 
     await window.mrpspPopulateRefundBillDropdown();
@@ -5108,6 +5123,7 @@ window.mrpspStudentAdjustRefundToDue = async function (refundKey) {
     alert('Could not complete refund adjustment: ' + (err?.message || err));
   }
 };
+
 
 // 7. Old Bills Check & Modify Engine (Admin)
 window.mrpspLoadOldBillsAudit = async function () {
