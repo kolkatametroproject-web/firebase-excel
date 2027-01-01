@@ -5005,6 +5005,69 @@ window.mrpspPopulateRefundBillDropdown = async function () {
 // 6. Student presses Refund Adjustment (Due Clear):
 //    NO new bill created -> increases existing Admin-approved payment directly,
 //    marks NON-REFUNDABLE Refund Adjustment in history, excludes from refund list.
+// 1. Helper: calculate ONLY actively reserved refunds (excludes adjusted/released/completed/cancelled)
+window.mrpspGetReservedRefundAmount = function (refunds = []) {
+  return refunds
+    .filter(r => {
+      if (!r) return false;
+      const st = String(r.status || '').toUpperCase();
+      if (['ADJUSTED_DUE_CLEAR', 'COMPLETED', 'CANCELLED', 'REJECTED'].includes(st)) return false;
+      if (r.releasedToPool === true) return false;
+      return ['PENDING', 'AWAITING_STUDENT_CHOICE', 'QR_UPLOADED'].includes(st);
+    })
+    .reduce((sum, r) => sum + Number(r.amount || 0), 0);
+};
+
+// 2. Final reusable email helper (uses personalEmail1 -> login email fallback)
+window.mrpspSendRefundEmail = async function ({
+  uid,
+  fallbackEmail = '',
+  name = '',
+  subjectTag = 'REFUND UPDATE',
+  amount = 0,
+  billNo = '',
+  refundKey = '',
+  mode = '',
+  utr = '',
+  message = ''
+}) {
+  let to = (fallbackEmail || '').trim();
+  let recipientName = (name || 'Member').trim();
+
+  if (uid) {
+    try {
+      const u = (await get(projectAwareRef(`users/${uid}`))).val() || {};
+      to = (u.personalEmail1 || u.email || to).trim();
+      recipientName = (u.name || u.email || recipientName).trim();
+    } catch (e) {
+      console.warn('Could not load user email:', e);
+    }
+  }
+
+  if (!to || typeof window.mrpspSendPaymentEmail !== 'function') return false;
+
+  try {
+    await window.mrpspSendPaymentEmail(
+      to,
+      recipientName,
+      subjectTag,
+      {
+        amount: Number(amount || 0),
+        purpose: `Refund (${billNo || refundKey || 'Project Fund'})${mode ? ' — ' + mode : ''}`,
+        transactionLast4: utr ? String(utr).slice(-4) : '',
+        paymentDate: new Date().toLocaleDateString('en-CA'),
+        paymentId: refundKey || billNo || ''
+      },
+      message
+    );
+    return true;
+  } catch (err) {
+    console.warn('Refund email failed:', err);
+    return false;
+  }
+};
+
+// 3. Final window.mrpspStudentAdjustRefundToDue
 window.mrpspStudentAdjustRefundToDue = async function (refundKey) {
   if (!auth.currentUser) return alert('Please sign in first.');
   if (!refundKey) return alert('Invalid refund record.');
@@ -5048,7 +5111,7 @@ window.mrpspStudentAdjustRefundToDue = async function (refundKey) {
       return alert(`Only ₹${m.remaining.toFixed(2)} is refundable on this bill.`);
     }
 
-    // Keep original refundedAmount unchanged so the amount is NOT reserved for refund
+    // Keep refundedAmount unchanged so this amount is NOT reserved for refund
     const newAdjAdded = Number((m.adjAdded + adjAmount).toFixed(2));
     const newVerifiedAmount = Number((m.totalAmount + adjAmount).toFixed(2));
     const newRemaining = Math.max(0, Number((m.origBase - m.refunded).toFixed(2)));
@@ -5064,13 +5127,12 @@ window.mrpspStudentAdjustRefundToDue = async function (refundKey) {
       by: auth.currentUser.email || auth.currentUser.uid
     };
 
-    // Update existing Admin-approved payment without reserving/consuming its refundable balance
     await update(billRef, {
       amount: newVerifiedAmount,
       originalPaidAmount: m.origBase,
       refundAdjustmentAdded: newAdjAdded,
-      refundedAmount: m.refunded,          // NOT increased — remains refundable
-      remainingRefundable: newRemaining,   // stays available for future/other refunds
+      refundedAmount: m.refunded,
+      remainingRefundable: newRemaining,
       nonRefundable: false,
       refundable: newRemaining > 0.009,
       hasRefundAdjustment: true,
@@ -5079,7 +5141,6 @@ window.mrpspStudentAdjustRefundToDue = async function (refundKey) {
       lastRefundKey: refundKey
     });
 
-    // Mark refund record as ADJUSTED_DUE_CLEAR
     await update(refundRef, {
       status: 'ADJUSTED_DUE_CLEAR',
       settlementMode: 'DUE_CLEAR',
@@ -5094,18 +5155,20 @@ window.mrpspStudentAdjustRefundToDue = async function (refundKey) {
       releasedToPool: true
     });
 
-    // Send confirmation email to the student's primary personal email (or login email fallback)
-    const u = (await get(projectAwareRef(`users/${refund.studentUid}`))).val() || {};
-    const to = u.personalEmail1 || u.email || refund.studentEmail;
-    if (to && typeof window.mrpspSendPaymentEmail === 'function') {
-      window.mrpspSendPaymentEmail(
-        to,
-        u.name || refund.studentName || 'Member',
-        'REFUND ADJUSTED — DUE CLEAR',
-        { amount: adjAmount, purpose: `Refund Adjustment (${sourceBillKey})`, paymentId: refundKey },
-        `Your refund of ₹${adjAmount.toFixed(2)} has been adjusted into your verified payment (₹${m.totalAmount.toFixed(2)} → ₹${newVerifiedAmount.toFixed(2)}).`
-      ).catch(console.warn);
-    }
+    await window.mrpspSendRefundEmail({
+      uid: refund.studentUid,
+      fallbackEmail: refund.studentEmail,
+      name: refund.studentName,
+      subjectTag: 'REFUND ADJUSTED — DUE CLEAR',
+      amount: adjAmount,
+      billNo: bill.billNo || bill.paymentId || sourceBillKey,
+      refundKey,
+      mode: 'DUE CLEAR (AUTO-ADJUSTMENT)',
+      message:
+        `Your refund of ₹${adjAmount.toFixed(2)} has been adjusted into your existing verified payment ` +
+        `(₹${m.totalAmount.toFixed(2)} → ₹${newVerifiedAmount.toFixed(2)}). ` +
+        `The amount is no longer reserved for refund and remains available in the refundable pool.`
+    });
 
     alert(
       `✅ Auto-adjustment complete!\n` +
@@ -22195,7 +22258,7 @@ window.mrpspAdminMarkStudentRefund = async function(){
     }
 
     const fundInfo=mrpspComputeAvailableFundBalance(liveFinance);
-    const reserved=mrpspComputeReservedRefunds(liveRefunds);
+    const reserved=window.mrpspGetReservedRefundAmount(refundList);
     const usable=Math.max(0,fundInfo.available-reserved);
     if(usable+0.001<amount){
       return alert(`Insufficient unallocated Project Funds.\nAvailable: ${mrpspMoney(fundInfo.available)}\nReserved: ${mrpspMoney(reserved)}\nRemaining: ${mrpspMoney(usable)}`);
