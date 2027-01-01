@@ -28738,8 +28738,8 @@ window.mrpspCuCancelAllPrevious = async function () {
     "sujoy@metro.project",
     "hodee@metro.project",
     "hodcseaiml@metro.project",
-    "dsen@metro.project",
     "hodeee@metro.project",
+    "dsen@metro.project",
     "arijita@metro.project"
   ]);
 
@@ -28839,7 +28839,8 @@ window.mrpspCuCancelAllPrevious = async function () {
     }
     students.sort((a, b) => a.displayName.localeCompare(b.displayName));
 
-    // B. Total Approved Purchases & Expenses from Balance Sheet (excludes refund payouts)
+    // B. Include: (1) Approved DEBIT starting with "Purchase:" (or with productName) + (2) Approved EXPENSE
+    //    Exclude: CREDIT entries, Pending/CANCELLED entries, and any REFUND payouts
     const finance = [];
     if (finSnap.exists()) {
       finSnap.forEach(c => {
@@ -28853,10 +28854,16 @@ window.mrpspCuCancelAllPrevious = async function () {
         .filter(x => {
           const type = String(x.type || "").trim().toUpperCase();
           const status = String(x.status || "Approved").trim().toUpperCase();
+          const desc = String(x.desc || "").trim();
           const source = String(x.source || "").toUpperCase();
-          const desc = String(x.desc || "").toUpperCase();
-          const isRefundPayout = source.includes("REFUND") || desc.includes("REFUND");
-          return (type === "DEBIT" || type === "EXPENSE") && status === "APPROVED" && !isRefundPayout;
+
+          if (status !== "APPROVED") return false;
+          if (source.includes("REFUND") || desc.toUpperCase().includes("REFUND")) return false;
+
+          const isPurchase = type === "DEBIT" && (desc.toLowerCase().startsWith("purchase:") || Boolean(x.productName));
+          const isExpense = type === "EXPENSE";
+
+          return isPurchase || isExpense;
         })
         .reduce((s, x) => s + (Number(x.amount) || 0), 0)
         .toFixed(2)
@@ -28889,7 +28896,7 @@ window.mrpspCuCancelAllPrevious = async function () {
     const liableCount = Math.max(0, students.length - exemptions.length);
     const perStudent = liableCount > 0 ? Number((remainingDynamic / liableCount).toFixed(2)) : 0;
 
-    // D. Verified Student Payments (preserved exactly from finance + eoffice_requests)
+    // D. Verified Student Payments (preserved from finance + eoffice_requests)
     const requests = [];
     if (reqSnap && reqSnap.exists()) {
       reqSnap.forEach(c => {
@@ -29017,7 +29024,7 @@ window.mrpspCuCancelAllPrevious = async function () {
 
     if (sumEl) {
       sumEl.innerHTML = `
-        <div class="pay-stat"><small>Approved asset purchase total</small><b>₹${fmt(m.assetTotal)}</b></div>
+        <div class="pay-stat"><small>Approved purchase &amp; expense total</small><b>₹${fmt(m.assetTotal)}</b></div>
         <div class="pay-stat"><small>Fixed dues of active exemption members</small><b>₹${fmt(m.exemptionTotal)}</b></div>
         <div class="pay-stat"><small>Remaining amount shared dynamically</small><b>₹${fmt(m.remainingDynamic)}</b></div>
         <div class="pay-stat"><small>Members sharing dynamic amount</small><b>${m.liableCount}</b></div>
@@ -29115,7 +29122,7 @@ window.mrpspCuCancelAllPrevious = async function () {
 
     if (sumEl) {
       sumEl.innerHTML = `
-        <div class="pay-stat"><small>Approved asset purchases</small><b>₹${fmt(m.assetTotal)}</b></div>
+        <div class="pay-stat"><small>Approved purchases &amp; expenses</small><b>₹${fmt(m.assetTotal)}</b></div>
         <div class="pay-stat"><small>Active fixed dues</small><b>₹${fmt(m.exemptionTotal)}</b></div>
         <div class="pay-stat"><small>Per-student dynamic due</small><b>₹${fmt(m.perStudent)}</b></div>
         <div class="pay-stat"><small>Members sharing dynamic</small><b>${m.liableCount}</b></div>
@@ -29250,7 +29257,7 @@ window.mrpspCuCancelAllPrevious = async function () {
     const otherFixed = Math.max(0, m.exemptionTotal - prevMemberFixed);
 
     if (amount > Math.max(0, m.assetTotal - otherFixed)) {
-      return alert("Fixed amount exceeds the remaining Balance Sheet purchase total.");
+      return alert("Fixed amount exceeds the remaining Balance Sheet purchase & expense total.");
     }
 
     try {
@@ -29319,7 +29326,7 @@ window.mrpspCuCancelAllPrevious = async function () {
       !confirm(
         "RESET ALL FIXED DUES?\n\n" +
         "• Deletes all old/active fixed-due exemptions.\n" +
-        "• Preserves 100% of Balance Sheet purchases, student payments, and refunds."
+        "• Preserves 100% of Balance Sheet purchases, expenses, student payments, and refunds."
       )
     ) return;
 
@@ -29337,7 +29344,11 @@ window.mrpspCuCancelAllPrevious = async function () {
   // 4. TAKE OVER ALL GLOBAL HOOKS (IGNORES ANY EARLIER CONFLICTING SCRIPTS)
   // ==========================================================================
   function installMasterAuthority() {
-    window.mrpspBuildDues = () => _masterModel || { students: [], rows: [], assetTotal: 0, exemptionTotal: 0, liableCount: 0, perStudent: 0, exemptions: [], allExemptions: [], finance: [] };
+    window.mrpspBuildDues = () => _masterModel || {
+      students: [], rows: [], assetTotal: 0, exemptionTotal: 0,
+      remainingDynamic: 0, exemptCount: 0, liableCount: 0, perStudent: 0,
+      exemptions: [], allExemptions: [], finance: []
+    };
     window.mrpspSyncMasterDueBreakup = () => syncMaster(true);
     window.mrpspRenderDueBreakup = () => renderAllSynced("breakup");
     window.mrpspRenderDueBreakupMaster = m => renderDueBreakup(m || _masterModel);
@@ -29373,10 +29384,9 @@ window.mrpspCuCancelAllPrevious = async function () {
       };
     }
 
-    console.log("✅ [MRPSP] Master Payment Authority active (Balance Sheet total + unified Due Breakup sync).");
+    console.log("✅ [MRPSP] Master Payment Authority active (Purchase + Expense total & unified Due Breakup sync).");
   }
 
-  // Install after page & module scripts finish loading
   if (document.readyState === "complete") {
     setTimeout(installMasterAuthority, 500);
   } else {
