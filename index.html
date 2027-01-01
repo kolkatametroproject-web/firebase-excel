@@ -23476,72 +23476,101 @@ window.mrpspDownloadPaidReceipt=function(requestKey){
     return "ACTIVE";
   }
 
-  mrpspBuildDues = function(){
-    const model = baseBuildDuesForPeriods();
-    const now = Date.now();
-    const all = (model.allExemptions || model.exemptions || []);
-    const active = all.filter(x=>mrpspExemptionWindow(x,now)==="ACTIVE");
-    const byStudent = new Map();
-    active.forEach(x=>{
-      const prior=byStudent.get(x.studentUid);
-      // Latest active exemption record for a student is the current fixed due.
-      if(!prior || Number(x.createdAt||0)>Number(prior.createdAt||0)) byStudent.set(x.studentUid,x);
-    });
-    const fixedTotal=[...byStudent.values()].reduce((sum,x)=>sum+(Number(x.amount)||0),0);
-    const liableCount=Math.max(0,model.students.length-byStudent.size);
-    const remaining=Math.max(0,Number(model.assetTotal||0)-fixedTotal);
-    const perStudent=liableCount>0?remaining/liableCount:0;
+ mrpspBuildDues = function () {
+  const model = baseBuildDuesForPeriods();
+  const now = Date.now();
+  const all = (model.allExemptions || model.exemptions || []);
+  const active = all.filter(x => mrpspExemptionWindow(x, now) === "ACTIVE");
+  const byStudent = new Map();
+  active.forEach(x => {
+    const prior = byStudent.get(x.studentUid);
+    // Latest active exemption record for a student is the current fixed due.
+    if (!prior || Number(x.createdAt || 0) > Number(prior.createdAt || 0)) byStudent.set(x.studentUid, x);
+  });
 
-    const rows=model.rows.map(st=>{
-      const fixed=byStudent.get(st.uid);
-      const due=fixed?Math.max(0,Number(fixed.amount)||0):perStudent;
-      // Gross paid comes from approved bills. Refund is displayed separately and is not subtracted in the carry-forward formula.
-      const grossPaid=Number((Number(st.grossPaid ?? st.paid)||0).toFixed(2));
-      const completedRefunds=Number((Number(st.refundedTotal)||0).toFixed(2));
-      // Accounting rule: payment history is gross and refunds never reduce it.
-      // Carry Forward = Dues - gross verified payments - DUE_CLEAR refunds + bank/account refunds.
-      // Refund totals/mode subtotals are computed from completed Refund Bills & Transactions above.
-      const toPaise=value=>Math.round((Number(value)||0)*100);
-      const dueClearRefund=Number((Number(st.dueClearRefund)||0).toFixed(2));
-      // Bank/account refund is added back only when the original verified payments
-      // exceed current dues. If payments do not exceed dues, its carry-forward effect is 0.
-      const bankRefundEligible = toPaise(grossPaid) > toPaise(due);
-      const bankRefund=bankRefundEligible?Number((Number(st.bankRefund)||0).toFixed(2)):0;
-      const effectivePayment=grossPaid;
-      const netPaid=grossPaid;
-      const balance=Number(((toPaise(due)-toPaise(grossPaid)-toPaise(dueClearRefund)+toPaise(bankRefund))/100).toFixed(2));
-      return {
-        ...st,
-        exempt:!!fixed,
-        exemptionPeriod:fixed||null,
-        due,
-        dueType:fixed?"FIXED_PERIOD":"DYNAMIC",
-        paid:grossPaid,
-        grossPaid,
-        refundedTotal:completedRefunds,
-        dueClearRefund,
-        bankRefund,
-        effectivePayment,
-        netPaid,
-        carryForward:balance,
-        balance,
-        overpaid:Math.max(0,-balance),
-        creditCarryForward:Math.max(0,-balance)
-      };
-    });
-    return {
-      ...model,
-      rows,
-      exemptions:active,
-      activeExemptions:active,
-      exemptionTotal:fixedTotal,
-      exemptCount:byStudent.size,
-      liableCount,
-      perStudent,
-      remainingAssetCost:remaining
-    };
+  const toPaise = value => Math.round((Number(value) || 0) * 100);
+  const fromPaise = paise => Number((paise / 100).toFixed(2));
+
+  // Include approved Procurement purchases (DEBIT) + approved Balance Sheet expenses (EXPENSE),
+  // excluding CREDIT rows and refund payouts so dues reflect the full ₹23,219.74 spend base.
+  const financeRows = Array.isArray(model.finance)
+    ? model.finance
+    : Object.values(model.finance || {});
+  const isSpendEntry = x => {
+    if (!x) return false;
+    const type = String(x.type || "").trim().toUpperCase();
+    const status = String(x.status || "Approved").trim().toUpperCase();
+    const desc = String(x.desc || "").trim();
+    const source = String(x.source || "").trim().toUpperCase();
+    if (status !== "APPROVED") return false;
+    if (source.includes("REFUND") || desc.toUpperCase().includes("REFUND")) return false;
+    const isPurchase = type === "DEBIT" && (desc.toLowerCase().startsWith("purchase:") || Boolean(x.productName));
+    return isPurchase || type === "EXPENSE";
   };
+  const ledgerSpendPaise = financeRows.length
+    ? financeRows.filter(isSpendEntry).reduce((sum, x) => sum + toPaise(x.amount), 0)
+    : toPaise(model.assetTotal || 0);
+  const assetTotal = fromPaise(ledgerSpendPaise);
 
+  const fixedTotalPaise = [...byStudent.values()].reduce((sum, x) => sum + toPaise(x.amount), 0);
+  const fixedTotal = fromPaise(fixedTotalPaise);
+  const liableCount = Math.max(0, (model.students || []).length - byStudent.size);
+  const remainingPaise = Math.max(0, ledgerSpendPaise - fixedTotalPaise);
+  const remaining = fromPaise(remainingPaise);
+  const perStudent = liableCount > 0 ? fromPaise(remainingPaise / liableCount) : 0;
+  const perStudentPaise = toPaise(perStudent);
+
+  const rows = (model.rows || []).map(st => {
+    const fixed = byStudent.get(st.uid);
+    const duePaise = fixed ? Math.max(0, toPaise(fixed.amount)) : perStudentPaise;
+    const due = fromPaise(duePaise);
+    // Gross paid comes from approved bills. Refund is displayed separately and is not subtracted in the carry-forward formula.
+    const grossPaid = fromPaise(toPaise(st.grossPaid ?? st.paid));
+    const completedRefunds = fromPaise(toPaise(st.refundedTotal));
+    // Accounting rule: payment history is gross and refunds never reduce it.
+    // Carry Forward = Dues - gross verified payments - DUE_CLEAR refunds + bank/account refunds.
+    const dueClearRefund = fromPaise(toPaise(st.dueClearRefund));
+    // Bank/account refund is added back only when the original verified payments
+    // exceed current dues. If payments do not exceed dues, its carry-forward effect is 0.
+    const bankRefundEligible = toPaise(grossPaid) > duePaise;
+    const bankRefund = bankRefundEligible ? fromPaise(toPaise(st.bankRefund)) : 0;
+    const balancePaise = duePaise - toPaise(grossPaid) - toPaise(dueClearRefund) + toPaise(bankRefund);
+    const balance = fromPaise(balancePaise);
+    return {
+      ...st,
+      exempt: !!fixed,
+      exemptionPeriod: fixed || null,
+      due,
+      dueType: fixed ? "FIXED_PERIOD" : "DYNAMIC",
+      paid: grossPaid,
+      grossPaid,
+      refundedTotal: completedRefunds,
+      dueClearRefund,
+      bankRefund,
+      effectivePayment: grossPaid,
+      netPaid: grossPaid,
+      carryForward: balance,
+      balance,
+      overpaid: Math.max(0, -balance),
+      creditCarryForward: Math.max(0, -balance)
+    };
+  });
+
+  const syncedModel = {
+    ...model,
+    assetTotal,
+    rows,
+    exemptions: active,
+    activeExemptions: active,
+    exemptionTotal: fixedTotal,
+    exemptCount: byStudent.size,
+    liableCount,
+    perStudent,
+    remainingAssetCost: remaining
+  };
+  window.mrpspMasterDueModel = syncedModel;
+  return syncedModel;
+};
   const baseRenderDueBreakupForPeriods = mrpspRenderDueBreakup;
   mrpspRenderDueBreakup = function(model){
     model=mrpspBuildDues();
