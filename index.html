@@ -21477,337 +21477,67 @@ window.mrpspLoadMemberPaymentDashboard = async function(mode){
   }
 };
 
-// Hook into dashboard loader
-const _origLoadMemberPaymentDashboard = window.mrpspLoadMemberPaymentDashboard;
-window.mrpspLoadMemberPaymentDashboard = async function (mode) {
-  if (typeof _origLoadMemberPaymentDashboard === 'function') {
-    await _origLoadMemberPaymentDashboard(mode);
-  }
-  if (mode === 'breakup') {
-    await window.mrpspRenderDueBreakup();
-  }
-};
-/* ============================================================================
-   MASTER DUE BREAKUP SYNCHRONIZER (SINGLE SOURCE OF TRUTH)
-   - Fetches live finance, exemptions, requests, and refunds from Firebase
-   - Runs mrpspBuildDues() once and caches it as window.mrpspMasterDueModel
-   - Forces every payment tab & tool to sync with Admin Due Breakup first
-============================================================================ */
- /* ============================================================================
-   SINGLE MASTER DUE BREAKUP ENGINE (SOURCE OF TRUTH FOR ALL PAYMENT SUBTABS)
-   - Preserves: Approved Asset Purchases, Student Payments, Completed Refunds
-   - Admin controls all Fixed Dues in Due Breakup (Overwrite / Delete / Reset All)
-   - All subtabs (Student-wise View, Dues & Receipts, Bill, Refunds, Requests)
-     sync in real time directly from this single function.
-============================================================================ */
-function mrpspBuildDues() {
-  const students = mrpspStudentUsers();
-  const studentUidSet = new Set(students.map(s => s.uid).filter(Boolean));
-  const finance = Object.entries(mrpspPaymentCache.finance || {}).map(([key, v]) => ({ key, ...v }));
-
-  // 1. Approved Asset Purchase Total ONLY (preserved)
-  const assetTotal = Number(
-    finance
-      .filter(x => x.type === "DEBIT" && x.status === "Approved" && (x.productName || String(x.desc || "").startsWith("Purchase:")))
-      .reduce((s, x) => s + (Number(x.amount) || 0), 0)
-      .toFixed(2)
-  );
-
-  // 2. Active Fixed Dues ONLY (valid current members, non-cancelled, within active window)
-  const now = Date.now();
-  const allExemptions = Object.entries(mrpspPaymentCache.exemptions || {}).map(([key, v]) => ({ key, ...v }));
-  const exemptByUid = new Map();
-
-  allExemptions.forEach(x => {
-    if (!x || !x.studentUid || !studentUidSet.has(x.studentUid)) return;
-    if (x.status === "CANCELLED" || x.cancelled === true || x.active === false) return;
-
-    const amt = Number(x.amount || 0);
-    if (!Number.isFinite(amt) || amt <= 0) return;
-
-    const isActive =
-      typeof mrpspExemptionWindow === "function"
-        ? mrpspExemptionWindow(x, now) === "ACTIVE"
-        : (!x.periodStartAt || now >= Number(x.periodStartAt)) &&
-          (!x.periodEndAt || now <= Number(x.periodEndAt));
-    if (!isActive) return;
-
-    const prev = exemptByUid.get(x.studentUid);
-    if (!prev || (Number(x.createdAt) || 0) >= (Number(prev.createdAt) || 0)) {
-      exemptByUid.set(x.studentUid, x);
+function mrpspBuildDues(){
+  const students=mrpspStudentUsers();
+  const finance=Object.entries(mrpspPaymentCache.finance||{}).map(([key,v])=>({key,...v}));
+  const assetTotal=finance.filter(x=>x.type==="DEBIT"&&x.status==="Approved"&&(x.productName||String(x.desc||"").startsWith("Purchase:"))).reduce((s,x)=>s+(Number(x.amount)||0),0);
+  const allExemptions=Object.entries(mrpspPaymentCache.exemptions||{}).map(([key,v])=>({key,...v}));
+  const exemptions=allExemptions.filter(x=>x.status!=="CANCELLED" && x.cancelled!==true);
+  const exemptSet=new Set(exemptions.map(x=>x.studentUid).filter(Boolean));
+  const exemptionTotal=exemptions.reduce((s,x)=>s+(Number(x.amount)||0),0);
+  const liableCount=Math.max(0,students.length-exemptSet.size);
+  const perStudent=liableCount>0?Math.max(0,assetTotal-exemptionTotal)/liableCount:0;
+  const requests=Object.entries(mrpspPaymentCache.requests||{}).map(([key,v])=>({key,...v}));
+  const approvedPayments={};
+  const requestByKey=new Map(requests.map(req=>[req.key,req]));
+  // Payment-tab calculation follows Student Pay rows. If an Admin deletes a row from
+  // Student Pay, its linked finance ledger entry remains untouched but is excluded
+  // from this tab's displayed paid/net/balance calculation.
+  finance.filter(x=>x.source==="VERIFIED_MEMBER_PAYMENT" && x.status==="Approved").forEach(x=>{
+    const linkedRequestKey=x.paymentRequestKey||x.requestKey||"";
+    if(linkedRequestKey && !requestByKey.has(linkedRequestKey))return;
+    if(linkedRequestKey){
+      const req=requestByKey.get(linkedRequestKey);
+      if(!(req?.type==="PROJECT_PAYMENT_VERIFICATION" && (req.status==="VERIFIED"||req.verified===true)))return;
+    }
+    if(x.studentUid)approvedPayments[x.studentUid]=(approvedPayments[x.studentUid]||0)+(Number(x.amount)||0);
+  });
+  // Include older verified requests if the linked finance entry predates studentUid tagging.
+  requests.filter(x=>x.type==="PROJECT_PAYMENT_VERIFICATION"&&(x.status==="VERIFIED"||x.verified===true)).forEach(req=>{
+    const linked=finance.find(x=>(x.paymentRequestKey===req.key||x.requestKey===req.key));
+    if(linked && linked.status==="Approved" && !linked.studentUid && req.createdBy){
+      approvedPayments[req.createdBy]=(approvedPayments[req.createdBy]||0)+(Number(linked.amount||req.amount)||0);
     }
   });
-
-  const exemptions = Array.from(exemptByUid.values());
-  const exemptCount = exemptions.length;
-  const exemptionTotal = Number(exemptions.reduce((s, x) => s + (Number(x.amount) || 0), 0).toFixed(2));
-  const remainingDynamic = Math.max(0, Number((assetTotal - exemptionTotal).toFixed(2)));
-  const liableCount = Math.max(0, students.length - exemptCount);
-  const perStudent = liableCount > 0 ? Number((remainingDynamic / liableCount).toFixed(2)) : 0;
-
-  // 3. Verified Student Payments (preserved)
-  const requests = Object.entries(mrpspPaymentCache.requests || {}).map(([key, v]) => ({ key, ...v }));
-  const approvedPayments = {};
-  const requestByKey = new Map(requests.map(req => [req.key, req]));
-
-  finance.filter(x => x.source === "VERIFIED_MEMBER_PAYMENT" && x.status === "Approved").forEach(x => {
-    const linkedRequestKey = x.paymentRequestKey || x.requestKey || "";
-    if (linkedRequestKey && !requestByKey.has(linkedRequestKey)) return;
-    if (linkedRequestKey) {
-      const req = requestByKey.get(linkedRequestKey);
-      if (!(req?.type === "PROJECT_PAYMENT_VERIFICATION" && (req.status === "VERIFIED" || req.verified === true))) return;
-    }
-    if (x.studentUid) approvedPayments[x.studentUid] = (approvedPayments[x.studentUid] || 0) + (Number(x.amount) || 0);
-  });
-
-  requests.filter(x => x.type === "PROJECT_PAYMENT_VERIFICATION" && (x.status === "VERIFIED" || x.verified === true)).forEach(req => {
-    const linked = finance.find(x => (x.paymentRequestKey === req.key || x.requestKey === req.key));
-    if (linked && linked.status === "Approved" && !linked.studentUid && req.createdBy) {
-      approvedPayments[req.createdBy] = (approvedPayments[req.createdBy] || 0) + (Number(linked.amount || req.amount) || 0);
+  // Completed refund total comes from the Refund Bills & Transactions records.
+  // Refunds are shown separately and never reduce Admin-approved payment.
+  // Carry Forward treatment depends on refund mode: DUE_CLEAR reduces the due,
+  // while CREDIT_TO_ACCOUNT (bank/account refund) is added back to the balance.
+  const refundedTotals={};
+  const dueClearTotals={};
+  const bankRefundTotals={};
+  mrpspGetStudentWiseRefunds(mrpspPaymentCache.refunds||{}).forEach(r=>{
+    if(r.status==="CLOSED" && r.studentUid && Number(r.amount)>0){
+      const amount=Number(r.amount)||0;
+      refundedTotals[r.studentUid]=(refundedTotals[r.studentUid]||0)+amount;
+      if(r.mode==="DUE_CLEAR") dueClearTotals[r.studentUid]=(dueClearTotals[r.studentUid]||0)+amount;
+      else if(r.mode==="CREDIT_TO_ACCOUNT") bankRefundTotals[r.studentUid]=(bankRefundTotals[r.studentUid]||0)+amount;
     }
   });
-
-  // 4. Completed Refunds (preserved)
-  const refundedTotals = {};
-  const dueClearTotals = {};
-  const bankRefundTotals = {};
-  mrpspGetStudentWiseRefunds(mrpspPaymentCache.refunds || {}).forEach(r => {
-    if (r.status === "CLOSED" && r.studentUid && Number(r.amount) > 0) {
-      const amount = Number(r.amount) || 0;
-      refundedTotals[r.studentUid] = (refundedTotals[r.studentUid] || 0) + amount;
-      if (r.mode === "DUE_CLEAR") dueClearTotals[r.studentUid] = (dueClearTotals[r.studentUid] || 0) + amount;
-      else if (r.mode === "CREDIT_TO_ACCOUNT") bankRefundTotals[r.studentUid] = (bankRefundTotals[r.studentUid] || 0) + amount;
-    }
+  const rows=students.map(st=>{
+    const paid=Number((approvedPayments[st.uid]||0).toFixed(2));
+    const refundedTotal=Number((refundedTotals[st.uid]||0).toFixed(2));
+    const exempt=exemptSet.has(st.uid);
+    const due=exempt?0:perStudent;
+    // Positive = outstanding due; negative = credit carried forward.
+    const dueClearRefund=Number((dueClearTotals[st.uid]||0).toFixed(2));
+    const bankRefund=Number((bankRefundTotals[st.uid]||0).toFixed(2));
+    const balance=Number((due-paid-dueClearRefund+bankRefund).toFixed(2));
+    return {...st,exempt,due,paid,grossPaid:paid,refundedTotal,dueClearRefund,bankRefund,balance,overpaid:Math.max(0,-balance)};
   });
-
-  // 5. Final Member Rows (identical across every subtab)
-  const rows = students.map(st => {
-    const paid = Number((approvedPayments[st.uid] || 0).toFixed(2));
-    const refundedTotal = Number((refundedTotals[st.uid] || 0).toFixed(2));
-    const fixedEx = exemptByUid.get(st.uid);
-    const exempt = Boolean(fixedEx);
-    const due = exempt ? Number(Number(fixedEx.amount || 0).toFixed(2)) : perStudent;
-    const dueClearRefund = Number((dueClearTotals[st.uid] || 0).toFixed(2));
-    const bankRefund = Number((bankRefundTotals[st.uid] || 0).toFixed(2));
-    const balance = Number((due - paid - dueClearRefund + bankRefund).toFixed(2));
-    return {
-      ...st,
-      exempt,
-      exemption: fixedEx || null,
-      due,
-      paid,
-      grossPaid: paid,
-      refundedTotal,
-      dueClearRefund,
-      bankRefund,
-      balance,
-      overpaid: Math.max(0, -balance)
-    };
-  });
-
-  return {
-    students,
-    rows,
-    assetTotal,
-    exemptionTotal,
-    remainingDynamic,
-    exemptCount,
-    liableCount,
-    perStudent,
-    exemptions,
-    allExemptions,
-    finance
-  };
-}
-window.mrpspBuildDues = mrpspBuildDues;
-
-// Real-time Firebase sync into mrpspPaymentCache -> Master Due Breakup
-window.mrpspSyncMasterDueBreakup = async function () {
-  const [finSnap, exSnap, reqSnap, refSnap] = await Promise.all([
-    get(projectAwareRef("finance")).catch(() => ({ exists: () => false })),
-    get(projectAwareRef(`${MRPSP_MEMBER_PAYMENT_PATH}/exemptions`)).catch(() => ({ exists: () => false })),
-    get(ref(db, "eoffice_requests")).catch(() => ({ exists: () => false })),
-    get(projectAwareRef(`${MRPSP_MEMBER_PAYMENT_PATH}/refunds`)).catch(() => ({ exists: () => false }))
-  ]);
-
-  mrpspPaymentCache.finance = finSnap.exists() ? finSnap.val() : {};
-  mrpspPaymentCache.exemptions = exSnap.exists() ? exSnap.val() : {};
-  mrpspPaymentCache.requests = reqSnap.exists() ? reqSnap.val() : {};
-  mrpspPaymentCache.refunds = refSnap.exists() ? refSnap.val() : {};
-
-  const model = mrpspBuildDues();
-  window.mrpspMasterDueModel = model;
-  return model;
-};
-
-// Admin: Delete ONE fixed due anytime
-window.mrpspDeleteExemptContribution = async function (exemptionKey, memberName) {
-  if (!isAdmin || !auth.currentUser) return alert("Administrator access required.");
-  if (!exemptionKey) return alert("Invalid exemption record.");
-  if (!confirm(`Delete fixed due for ${memberName || "this member"}? They will immediately return to DYNAMIC SHARE.`)) return;
-
-  try {
-    await remove(projectAwareRef(`${MRPSP_MEMBER_PAYMENT_PATH}/exemptions/${exemptionKey}`));
-    await window.mrpspLoadMemberPaymentDashboard("breakup");
-  } catch (e) {
-    console.error(e);
-    alert("Could not delete fixed due: " + (e.message || e));
-  }
-};
-
-// Admin: Reset ALL fixed dues & recalculate fresh (preserves all payments, refunds & asset purchases)
-window.mrpspResetAllFixedDues = async function () {
-  if (!isAdmin || !auth.currentUser) return alert("Administrator access required.");
-  const ok = confirm(
-    "RESET ALL FIXED DUES & RECALCULATE FROM SCRATCH?\n\n" +
-    "• DELETES: All old/stale fixed-due exemption records.\n" +
-    "• PRESERVES: All Approved Asset Purchases, Student Payments, and Refunds.\n" +
-    "• RESULT: Every member starts on clean Dynamic Share until you set new fixed dues."
-  );
-  if (!ok) return;
-
-  try {
-    await remove(projectAwareRef(`${MRPSP_MEMBER_PAYMENT_PATH}/exemptions`));
-    alert("All old fixed-due records deleted. Dues recalculated cleanly from Approved Asset Purchases.");
-    await window.mrpspLoadMemberPaymentDashboard("breakup");
-  } catch (e) {
-    console.error(e);
-    alert("Could not reset fixed dues: " + (e.message || e));
-  }
-};
-
-// Render Due Breakup directly from mrpspBuildDues() so it ALWAYS matches Student-wise View & Dues
-window.mrpspRenderDueBreakupMaster = function (model) {
-  const m = model || mrpspBuildDues();
-  const summaryEl = document.getElementById("mrpspDueCalculationSummary");
-  const activeListEl = document.getElementById("mrpspExemptContributionList");
-  const tableEl = document.getElementById("mrpspDueBreakupTable");
-  const fmt = n => Number(n || 0).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-
-  if (summaryEl) {
-    summaryEl.innerHTML = `
-      <div class="pay-stat"><small>Approved asset purchase total</small><b>₹${fmt(m.assetTotal)}</b></div>
-      <div class="pay-stat"><small>Fixed dues of active exemption members</small><b>₹${fmt(m.exemptionTotal)}</b></div>
-      <div class="pay-stat"><small>Remaining amount shared dynamically</small><b>₹${fmt(m.remainingDynamic)}</b></div>
-      <div class="pay-stat"><small>Members sharing dynamic amount</small><b>${m.liableCount}</b></div>
-      <div class="pay-stat"><small>Current dynamic due per member</small><b>₹${fmt(m.perStudent)}</b></div>
-    `;
-  }
-
-  if (activeListEl) {
-    const resetBtn = isAdmin
-      ? `<button type="button" class="danger" style="padding:6px 12px;font-size:11px;" onclick="window.mrpspResetAllFixedDues()"><i class="fas fa-rotate-left"></i> RESET ALL FIXED DUES</button>`
-      : "";
-    activeListEl.innerHTML = !m.exemptions.length
-      ? `<div class="pay-stat" style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
-           <div><small>Currently Present Fixed Dues (0)</small><p class="pay-muted" style="margin:6px 0 0;">All ${m.liableCount} payable members are on Dynamic Share.</p></div>
-           ${resetBtn}
-         </div>`
-      : `<div style="border:1px solid #fde68a;border-radius:12px;background:#fffbeb;padding:14px;">
-           <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
-             <strong style="color:#92400e;">Currently Present Fixed Dues (${m.exemptions.length})</strong>
-             <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
-               <span class="pay-chip warn">Total Fixed: ₹${fmt(m.exemptionTotal)}</span>
-               ${resetBtn}
-             </div>
-           </div>
-           <div class="pay-table-wrap" style="background:#fff;">
-             <table>
-               <thead><tr><th>MEMBER</th><th>FIXED AMOUNT</th><th>PERIOD</th><th>REASON</th>${isAdmin ? '<th style="text-align:center;">ACTION</th>' : ''}</tr></thead>
-               <tbody>
-                 ${m.exemptions.map(ex => `
-                   <tr>
-                     <td><b>${mrpspEscPay(ex.studentName || ex.studentUid)}</b></td>
-                     <td><b>₹${fmt(ex.amount)}</b></td>
-                     <td>${mrpspEscPay(ex.periodStartDate || "-")} to ${mrpspEscPay(ex.periodEndDate || "-")}</td>
-                     <td>${mrpspEscPay(ex.reason || "-")}</td>
-                     ${isAdmin ? `<td style="text-align:center;"><button type="button" class="danger" style="padding:6px 12px;font-size:11px;" onclick="window.mrpspDeleteExemptContribution('${ex.key}','${mrpspEscPay(ex.studentName || "").replace(/'/g, "\\'")}')"><i class="fas fa-trash"></i> DELETE</button></td>` : ""}
-                   </tr>`).join("")}
-               </tbody>
-             </table>
-           </div>
-         </div>`;
-  }
-
-  if (tableEl) {
-    tableEl.innerHTML = `
-      <table>
-        <thead><tr><th>MEMBER</th><th>CURRENT DUES</th><th>VERIFIED PAID</th><th>REFUND</th><th>OUTSTANDING / CREDIT</th><th>CALCULATION</th></tr></thead>
-        <tbody>
-          ${m.rows.map(r => `
-            <tr>
-              <td>${mrpspEscPay(mrpspName(r))}</td>
-              <td><b>₹${fmt(r.due)}</b></td>
-              <td>₹${fmt(r.paid)}</td>
-              <td>₹${fmt(r.refundedTotal)}</td>
-              <td><b>₹${fmt(r.balance)}</b></td>
-              <td><span class="pay-chip ${r.exempt ? "warn" : "ok"}">${r.exempt ? "FIXED FOR PERIOD" : "DYNAMIC SHARE"}</span></td>
-            </tr>`).join("")}
-        </tbody>
-      </table>`;
-  }
-};
-
-// Hook every payment dashboard load & subtab switch to sync live from Due Breakup first
-const _mrpspOrigLoadDash = window.mrpspLoadMemberPaymentDashboard;
-window.mrpspLoadMemberPaymentDashboard = async function (mode) {
-  const master = await window.mrpspSyncMasterDueBreakup();
-  if (typeof _mrpspOrigLoadDash === "function") {
-    await _mrpspOrigLoadDash(mode);
-  }
-  if (mode === "breakup") {
-    window.mrpspRenderDueBreakupMaster(master);
-  }
-};
-
-const _mrpspOrigToggleMode = window.togglePaymentMode;
-window.togglePaymentMode = async function (mode) {
-  await window.mrpspSyncMasterDueBreakup();
-  if (typeof _mrpspOrigToggleMode === "function") {
-    return _mrpspOrigToggleMode(mode);
-  }
-};
-window.mrpspBuildDues = mrpspBuildDues;
-window.mrpspMasterDueModel = null;
-// 1. Sync Master Due Breakup whenever ANY payment dashboard mode loads
-const _mrpspPrevLoadDashboard = window.mrpspLoadMemberPaymentDashboard;
-window.mrpspLoadMemberPaymentDashboard = async function (mode) {
-  await window.mrpspSyncMasterDueBreakup();
-  if (typeof _mrpspPrevLoadDashboard === "function") {
-    return await _mrpspPrevLoadDashboard(mode);
-  }
-};
-
-// 2. Sync Master Due Breakup whenever switching to ANY payment sub-tab
-const _mrpspPrevToggleMode = window.togglePaymentMode;
-window.togglePaymentMode = async function (mode) {
-  try {
-    await window.mrpspSyncMasterDueBreakup();
-  } catch (err) {
-    console.warn("Master Due Breakup sync warning:", err);
-  }
-  if (typeof _mrpspPrevToggleMode === "function") {
-    return _mrpspPrevToggleMode(mode);
-  }
-};
-
-// 3. Sync Master Due Breakup before sending Payment Request Emails to All
-const _mrpspPrevSendReqAll = window.mrpspSendPaymentRequestToAll;
-if (typeof _mrpspPrevSendReqAll === "function") {
-  window.mrpspSendPaymentRequestToAll = async function (...args) {
-    await window.mrpspSyncMasterDueBreakup();
-    return await _mrpspPrevSendReqAll.apply(this, args);
-  };
+  return {students,rows,assetTotal,exemptionTotal,exemptCount:exemptSet.size,liableCount,perStudent,exemptions,allExemptions,finance};
 }
 
-// 4. Sync Master Due Breakup before rendering Selected Dues statement
-const _mrpspPrevRenderDues = window.mrpspRenderSelectedDues;
-if (typeof _mrpspPrevRenderDues === "function") {
-  window.mrpspRenderSelectedDues = async function (...args) {
-    await window.mrpspSyncMasterDueBreakup();
-    return await _mrpspPrevRenderDues.apply(this, args);
-  };
-}
 function mrpspRenderPaymentViews(mode){
   const model=mrpspBuildDues();
   const admin=isAdmin===true;
@@ -22263,7 +21993,6 @@ function mrpspRenderDueBreakup(model){
 }
 
 window.mrpspAddExemptContribution=async function(){
-  
   if(!isAdmin||!auth.currentUser)return alert("Administrator access required.");
   const uid=document.getElementById("mrpspExemptStudent")?.value;
   const amount=Number(document.getElementById("mrpspExemptAmount")?.value);
@@ -23866,6 +23595,49 @@ window.mrpspDownloadPaidReceipt=function(requestKey){
       studentSelect.dataset.fixedDuePrefill="1";
     }
   };
+
+  window.mrpspAddExemptContribution=async function(){
+    if(!isAdmin||!auth.currentUser)return alert("Administrator access required.");
+    const uid=document.getElementById("mrpspExemptStudent")?.value;
+    const amount=Number(document.getElementById("mrpspExemptAmount")?.value);
+    const startDate=document.getElementById("mrpspExemptStartDate")?.value;
+    const endDate=document.getElementById("mrpspExemptEndDate")?.value;
+    const reason=(document.getElementById("mrpspExemptReason")?.value||"").trim();
+    const student=mrpspStudentUsers().find(s=>s.uid===uid);
+    if(!student)return alert("Select a student or Project Head.");
+    if(!Number.isFinite(amount)||amount<=0)return alert("Enter fixed dues greater than zero. Exemption does not mean zero dues.");
+    if(!startDate||!endDate)return alert("Select both exemption start date and end date.");
+    const startAt=new Date(startDate+"T00:00:00").getTime();
+    const endAt=new Date(endDate+"T23:59:59.999").getTime();
+    if(!Number.isFinite(startAt)||!Number.isFinite(endAt)||endAt<startAt)return alert("Exemption end date must be on or after the start date.");
+    if(endAt>startAt+25*24*60*60*1000-1)return alert("A fixed-dues period can run for a maximum of 25 calendar days from its start date. After day 25, the member automatically returns to dynamic dues.");
+    if(!reason)return alert("Reason is required.");
+    const model=mrpspBuildDues();
+    const existing=model.allExemptions||[];
+    const now=Date.now();
+    const current=existing.find(x=>x.studentUid===uid&&mrpspExemptionWindow(x,now)==="ACTIVE");
+    if(current)return alert("This member already has an active fixed-dues period. Cancel it or let it expire before creating another.");
+    const fixedAlready=model.exemptionTotal||0;
+    if(amount>Math.max(0,model.assetTotal-fixedAlready))return alert("This fixed amount exceeds the remaining asset purchase cost available for allocation.");
+    try{
+      await push(projectAwareRef(`${MRPSP_MEMBER_PAYMENT_PATH}/exemptions`),{
+        studentUid:uid,studentName:mrpspName(student),amount,reason,
+        status:"ACTIVE",periodStartDate:startDate,periodEndDate:endDate,
+        periodStartAt:startAt,periodEndAt:endAt,
+        createdAt:now,createdBy:auth.currentUser.uid,
+        createdByEmail:auth.currentUser.email||""
+      });
+      document.getElementById("mrpspExemptAmount").value="";
+      document.getElementById("mrpspExemptEndDate").value="";
+      document.getElementById("mrpspExemptReason").value="";
+      alert("Fixed dues period saved. This member will owe the entered amount during the selected period. Other payable members, including Project Head, share the remaining asset cost. After the end date, this member automatically returns to the dynamic due formula.");
+      await window.mrpspLoadMemberPaymentDashboard("breakup");
+    }catch(e){
+      console.error(e);
+      alert("Could not save fixed-dues period: "+(e.message||e));
+    }
+  };
+
   window.mrpspCancelDuesExemption=async function(exemptionKey){
     if(!isAdmin||!auth.currentUser)return alert("Administrator access required.");
     const item=mrpspPaymentCache.exemptions?.[exemptionKey];
@@ -28728,604 +28500,6 @@ window.mrpspCuCancelAllPrevious = async function () {
       alert('Failed to cancel previous statements: ' + (err?.message || err));
     }
   };
-</script>
-  <script id="mrpsp-master-payment-authority">
-(function () {
-  "use strict";
-
-  const NON_PAYING_EMAILS = new Set([
-    "heerok@metro.project",
-    "sujoy@metro.project",
-    "hodee@metro.project",
-    "dsen@metro.project",
-    "hodcseaiml@metro.project",
-    "hodeee@metro.project",
-    "arijita@metro.project"
-  ]);
-
-  let _masterModel = null;
-  let _syncPromise = null;
-  let _isPatching = false;
-
-  function esc(v) {
-    return String(v ?? "").replace(/[&<>"']/g, s => ({
-      "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
-    }[s]));
-  }
-
-  function fmt(n) {
-    return Number(n || 0).toLocaleString("en-IN", {
-      minimumFractionDigits: 2,
-      maximumFractionDigits: 2
-    });
-  }
-
-  function normName(s) {
-    return String(s || "")
-      .replace(/\(project head\)/gi, "")
-      .replace(/\s+/g, " ")
-      .trim()
-      .toLowerCase();
-  }
-
-  function isActiveExemption(ex, now) {
-    if (!ex || ex.status === "CANCELLED" || ex.cancelled === true || ex.active === false) return false;
-    const amt = Number(ex.amount ?? ex.fixedAmount ?? 0);
-    if (!Number.isFinite(amt) || amt <= 0) return false;
-
-    const startStr = ex.periodStartDate || ex.startDate || "";
-    const endStr = ex.periodEndDate || ex.endDate || "";
-    const startAt = Number(ex.periodStartAt || (startStr ? Date.parse(startStr + "T00:00:00") : 0));
-    const maxEndAt = startAt ? startAt + 25 * 24 * 60 * 60 * 1000 - 1 : Infinity;
-    const rawEndAt = Number(ex.periodEndAt || (endStr ? Date.parse(endStr + "T23:59:59.999") : maxEndAt));
-    const endAt = Math.min(rawEndAt || maxEndAt, maxEndAt);
-
-    if (startAt && now < startAt) return false;
-    if (Number.isFinite(endAt) && now > endAt) return false;
-    return true;
-  }
-
-  async function computeMasterDues() {
-    const fb = window.fmFirebase;
-    if (!fb || !window.projectAwareRef || !window.db) {
-      throw new Error("Firebase bridge not ready yet.");
-    }
-
-    const [usersSnap, finSnap, exSnap, reqSnap, refSnap] = await Promise.all([
-      fb.get(window.projectAwareRef("users")),
-      fb.get(window.projectAwareRef("finance")),
-      fb.get(window.projectAwareRef("memberPayment/exemptions")).catch(() => ({ exists: () => false })),
-      fb.get(fb.ref(window.db, "eoffice_requests")).catch(() => ({ exists: () => false })),
-      fb.get(window.projectAwareRef("memberPayment/refunds")).catch(() => ({ exists: () => false }))
-    ]);
-
-    const students = [];
-    const uidSet = new Set();
-
-    if (usersSnap.exists()) {
-      usersSnap.forEach(c => {
-        const u = c.val() || {};
-        const uid = c.key;
-        const email = String(u.email || "").trim().toLowerCase();
-        const role = String(u.role || "").trim().toUpperCase();
-        const isPH = u.isProjectHead === true || role === "PROJECT_HEAD" || email === "soham@metro.project";
-
-        if (
-          !isPH &&
-          (u.excludeFromDues === true ||
-            NON_PAYING_EMAILS.has(email) ||
-            ["TEACHER", "FACULTY", "HOD", "AUDITOR"].includes(role))
-        ) {
-          return;
-        }
-
-        uidSet.add(uid);
-        const rawName = (u.name || u.email || uid).trim();
-        students.push({
-          uid,
-          name: rawName,
-          email: u.email || "",
-          personalEmail1: u.personalEmail1 || "",
-          isProjectHead: isPH,
-          displayName: isPH && !rawName.toLowerCase().includes("project head")
-            ? `${rawName} (Project Head)`
-            : rawName
-        });
-      });
-    }
-    students.sort((a, b) => a.displayName.localeCompare(b.displayName));
-
-    // Approved DEBIT starting with "Purchase:" (or with productName) + Approved EXPENSE (excludes CREDIT & refunds)
-    const finance = [];
-    if (finSnap.exists()) {
-      finSnap.forEach(c => {
-        const v = c.val();
-        if (v) finance.push({ key: c.key, ...v });
-      });
-    }
-
-    const assetTotal = Number(
-      finance
-        .filter(x => {
-          const type = String(x.type || "").trim().toUpperCase();
-          const status = String(x.status || "Approved").trim().toUpperCase();
-          const desc = String(x.desc || "").trim();
-          const source = String(x.source || "").toUpperCase();
-
-          if (status !== "APPROVED") return false;
-          if (source.includes("REFUND") || desc.toUpperCase().includes("REFUND")) return false;
-
-          const isPurchase = type === "DEBIT" && (desc.toLowerCase().startsWith("purchase:") || Boolean(x.productName));
-          const isExpense = type === "EXPENSE";
-          return isPurchase || isExpense;
-        })
-        .reduce((s, x) => s + (Number(x.amount) || 0), 0)
-        .toFixed(2)
-    );
-
-    const now = Date.now();
-    const allExemptions = [];
-    const exemptByUid = new Map();
-
-    if (exSnap && exSnap.exists()) {
-      exSnap.forEach(c => {
-        const x = { key: c.key, ...(c.val() || {}) };
-        allExemptions.push(x);
-        if (!x.studentUid || !uidSet.has(x.studentUid)) return;
-        if (!isActiveExemption(x, now)) return;
-
-        const prev = exemptByUid.get(x.studentUid);
-        if (!prev || (Number(x.createdAt) || 0) >= (Number(prev.createdAt) || 0)) {
-          exemptByUid.set(x.studentUid, x);
-        }
-      });
-    }
-
-    const exemptions = Array.from(exemptByUid.values());
-    const exemptionTotal = Number(
-      exemptions.reduce((s, x) => s + (Number(x.amount ?? x.fixedAmount) || 0), 0).toFixed(2)
-    );
-    const remainingDynamic = Math.max(0, Number((assetTotal - exemptionTotal).toFixed(2)));
-    const liableCount = Math.max(0, students.length - exemptions.length);
-    const perStudent = liableCount > 0 ? Number((remainingDynamic / liableCount).toFixed(2)) : 0;
-
-    // Verified Student Payments (preserved)
-    const requests = [];
-    if (reqSnap && reqSnap.exists()) {
-      reqSnap.forEach(c => {
-        const v = c.val();
-        if (v) requests.push({ key: c.key, ...v });
-      });
-    }
-    const reqByKey = new Map(requests.map(r => [r.key, r]));
-    const paidByUid = {};
-
-    finance
-      .filter(x => x.source === "VERIFIED_MEMBER_PAYMENT" && String(x.status || "Approved").trim().toUpperCase() === "APPROVED")
-      .forEach(x => {
-        const linkedKey = x.paymentRequestKey || x.requestKey || "";
-        if (linkedKey && !reqByKey.has(linkedKey)) return;
-        if (linkedKey) {
-          const req = reqByKey.get(linkedKey);
-          if (!(req?.type === "PROJECT_PAYMENT_VERIFICATION" && (req.status === "VERIFIED" || req.verified === true))) return;
-        }
-        if (x.studentUid) paidByUid[x.studentUid] = (paidByUid[x.studentUid] || 0) + (Number(x.amount) || 0);
-      });
-
-    requests
-      .filter(r => r.type === "PROJECT_PAYMENT_VERIFICATION" && (r.status === "VERIFIED" || r.verified === true))
-      .forEach(req => {
-        const linked = finance.find(x => x.paymentRequestKey === req.key || x.requestKey === req.key);
-        if (linked && String(linked.status || "Approved").trim().toUpperCase() === "APPROVED" && !linked.studentUid && req.createdBy) {
-          paidByUid[req.createdBy] = (paidByUid[req.createdBy] || 0) + (Number(linked.amount || req.amount) || 0);
-        }
-      });
-
-    // Completed Refunds (preserved)
-    const refundedByUid = {};
-    const dueClearByUid = {};
-    const bankRefundByUid = {};
-
-    if (refSnap && refSnap.exists()) {
-      refSnap.forEach(c => {
-        const r = c.val() || {};
-        if (r.status === "CLOSED" && r.studentUid && Number(r.amount) > 0) {
-          const amt = Number(r.amount) || 0;
-          refundedByUid[r.studentUid] = (refundedByUid[r.studentUid] || 0) + amt;
-          if (r.mode === "DUE_CLEAR") dueClearByUid[r.studentUid] = (dueClearByUid[r.studentUid] || 0) + amt;
-          else if (r.mode === "CREDIT_TO_ACCOUNT") bankRefundByUid[r.studentUid] = (bankRefundByUid[r.studentUid] || 0) + amt;
-        }
-      });
-    }
-
-    const rows = students.map(st => {
-      const ex = exemptByUid.get(st.uid);
-      const exempt = Boolean(ex);
-      const due = exempt ? Number(Number(ex.amount ?? ex.fixedAmount ?? 0).toFixed(2)) : perStudent;
-      const paid = Number((paidByUid[st.uid] || 0).toFixed(2));
-      const refundedTotal = Number((refundedByUid[st.uid] || 0).toFixed(2));
-      const dueClearRefund = Number((dueClearByUid[st.uid] || 0).toFixed(2));
-      const bankRefund = Number((bankRefundByUid[st.uid] || 0).toFixed(2));
-      const balance = Number((due - paid - dueClearRefund + bankRefund).toFixed(2));
-      return {
-        ...st,
-        exempt,
-        exemption: ex || null,
-        due,
-        paid,
-        grossPaid: paid,
-        refundedTotal,
-        dueClearRefund,
-        bankRefund,
-        balance,
-        overpaid: Math.max(0, -balance)
-      };
-    });
-
-    _masterModel = {
-      students,
-      rows,
-      assetTotal,
-      exemptionTotal,
-      remainingDynamic,
-      exemptCount: exemptions.length,
-      liableCount,
-      perStudent,
-      exemptions,
-      allExemptions,
-      finance
-    };
-
-    window.mrpspMasterDueModel = _masterModel;
-    return _masterModel;
-  }
-
-  async function syncMaster(force) {
-    if (_syncPromise && !force) return _syncPromise;
-    _syncPromise = computeMasterDues().finally(() => { _syncPromise = null; });
-    return _syncPromise;
-  }
-
-  // 1. Render Due Breakup cleanly (no flicker)
-  function renderDueBreakupOnly(m) {
-    if (!m) return;
-    _isPatching = true;
-    try {
-      const sumEl = document.getElementById("mrpspDueCalculationSummary");
-      const listEl = document.getElementById("mrpspExemptContributionList");
-      const tblEl = document.getElementById("mrpspDueBreakupTable");
-      const selEl = document.getElementById("mrpspExemptStudent");
-
-      if (selEl) {
-        const prevVal = selEl.value;
-        selEl.innerHTML =
-          '<option value="">Select student</option>' +
-          m.students.map(s => `<option value="${s.uid}">${esc(s.displayName)}</option>`).join("");
-        if (prevVal) selEl.value = prevVal;
-      }
-
-      if (sumEl) {
-        sumEl.innerHTML = `
-          <div class="pay-stat"><small>Approved purchase &amp; expense total</small><b>₹${fmt(m.assetTotal)}</b></div>
-          <div class="pay-stat"><small>Fixed dues of active exemption members</small><b>₹${fmt(m.exemptionTotal)}</b></div>
-          <div class="pay-stat"><small>Remaining amount shared dynamically</small><b>₹${fmt(m.remainingDynamic)}</b></div>
-          <div class="pay-stat"><small>Members sharing dynamic amount</small><b>${m.liableCount}</b></div>
-          <div class="pay-stat"><small>Current dynamic due per member</small><b>₹${fmt(m.perStudent)}</b></div>
-        `;
-      }
-
-      if (listEl) {
-        const resetBtn = window.isAdmin
-          ? `<button type="button" class="danger" style="padding:6px 12px;font-size:11px;" onclick="window.mrpspResetAllFixedDues()"><i class="fas fa-rotate-left"></i> RESET ALL FIXED DUES</button>`
-          : "";
-        listEl.innerHTML = !m.exemptions.length
-          ? `<div class="pay-stat" style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
-               <div><small>Currently Present Fixed Dues (0)</small><p class="pay-muted" style="margin:6px 0 0;">All ${m.liableCount} payable members are on Dynamic Share.</p></div>
-               ${resetBtn}
-             </div>`
-          : `<div style="border:1px solid #fde68a;border-radius:12px;background:#fffbeb;padding:14px;">
-               <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
-                 <strong style="color:#92400e;">Currently Present Fixed Dues (${m.exemptions.length})</strong>
-                 <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
-                   <span class="pay-chip warn">Total Fixed: ₹${fmt(m.exemptionTotal)}</span>
-                   ${resetBtn}
-                 </div>
-               </div>
-               <div class="pay-table-wrap" style="background:#fff;">
-                 <table>
-                   <thead><tr><th>MEMBER</th><th>FIXED AMOUNT</th><th>PERIOD</th><th>REASON</th>${window.isAdmin ? '<th style="text-align:center;">ACTION</th>' : ""}</tr></thead>
-                   <tbody>
-                     ${m.exemptions.map(ex => `
-                       <tr>
-                         <td><b>${esc(ex.studentName || ex.studentUid)}</b></td>
-                         <td><b>₹${fmt(ex.amount ?? ex.fixedAmount)}</b></td>
-                         <td>${esc(ex.periodStartDate || ex.startDate || "-")} to ${esc(ex.periodEndDate || ex.endDate || "-")}</td>
-                         <td>${esc(ex.reason || "-")}</td>
-                         ${window.isAdmin ? `<td style="text-align:center;"><button type="button" class="danger" style="padding:6px 12px;font-size:11px;" onclick="window.mrpspDeleteExemptContribution('${ex.key}','${esc(ex.studentName || "").replace(/'/g, "\\'")}')"><i class="fas fa-trash"></i> DELETE</button></td>` : ""}
-                       </tr>`).join("")}
-                   </tbody>
-                 </table>
-               </div>
-             </div>`;
-      }
-
-      if (tblEl) {
-        tblEl.innerHTML = `
-          <table>
-            <thead><tr><th>MEMBER</th><th>CURRENT DUES</th><th>VERIFIED PAID</th><th>REFUND</th><th>OUTSTANDING / CREDIT</th><th>CALCULATION</th></tr></thead>
-            <tbody>
-              ${m.rows.map(r => `
-                <tr>
-                  <td>${esc(r.displayName)}</td>
-                  <td><b>₹${fmt(r.due)}</b></td>
-                  <td>₹${fmt(r.paid)}</td>
-                  <td>₹${fmt(r.refundedTotal)}</td>
-                  <td style="font-weight:700;color:${r.balance <= 0 ? "#166534" : "#b45309"};">
-                    ${r.balance < 0 ? `-₹${fmt(-r.balance)} (Credit)` : `₹${fmt(r.balance)}`}
-                  </td>
-                  <td><span class="pay-chip ${r.exempt ? "warn" : "ok"}">${r.exempt ? "FIXED FOR PERIOD" : "DYNAMIC SHARE"}</span></td>
-                </tr>`).join("")}
-            </tbody>
-          </table>`;
-      }
-    } finally {
-      _isPatching = false;
-    }
-  }
-
-  // 2. Patch Student-wise View numbers IN-PLACE (keeps VIEW / DELETE BILLS untouched)
-  function patchStudentWiseInPlace(m) {
-    if (!m) return;
-    _isPatching = true;
-    try {
-      const sumEl = document.getElementById("mrpspStudentWiseSummary");
-      if (sumEl) {
-        const cards = sumEl.querySelectorAll(".pay-stat");
-        if (cards.length >= 4) {
-          const vals = [`₹${fmt(m.assetTotal)}`, `₹${fmt(m.exemptionTotal)}`, `₹${fmt(m.perStudent)}`, String(m.liableCount)];
-          vals.forEach((v, i) => {
-            const b = cards[i].querySelector("b");
-            if (b && b.textContent !== v) b.textContent = v;
-          });
-        }
-      }
-
-      const tblEl = document.getElementById("mrpspStudentWiseTable");
-      if (tblEl) {
-        const byName = new Map(m.rows.map(r => [normName(r.name), r]));
-        tblEl.querySelectorAll("tbody tr").forEach(tr => {
-          const tds = tr.querySelectorAll("td");
-          if (tds.length < 6) return;
-          const row = byName.get(normName(tds[0].textContent));
-          if (!row) return;
-
-          tds[1].textContent = `₹${fmt(row.due)}`;
-          tds[2].textContent = `₹${fmt(row.paid)}`;
-          tds[3].textContent = `₹${fmt(row.refundedTotal)}`;
-          tds[4].innerHTML = `<span style="font-weight:700;color:${row.balance <= 0 ? "#166534" : "#b45309"};">${row.balance < 0 ? `₹${fmt(-row.balance)} credit` : `₹${fmt(row.balance)} due`}</span>`;
-          tds[5].innerHTML = `<span class="pay-chip ${row.exempt ? "warn" : "ok"}">${row.exempt ? "FIXED" : "DYNAMIC"}</span>`;
-          // tds[6] (VIEW / DELETE BILLS) is intentionally NOT touched!
-        });
-      }
-    } finally {
-      _isPatching = false;
-    }
-  }
-
-  // 3. Patch Dues & Receipts summary cards IN-PLACE (keeps all receipts, refund tables & buttons untouched)
-  function patchDuesStatementInPlace(m) {
-    if (!m) return;
-    const stmtEl = document.getElementById("mrpspDuesStatement");
-    if (!stmtEl) return;
-
-    const picker = document.getElementById("mrpspDuesStudentPicker");
-    const targetUid = (window.isAdmin && picker && picker.value) ? picker.value : (window.auth?.currentUser?.uid || "");
-    const row = m.rows.find(r => r.uid === targetUid);
-    if (!row) return;
-
-    _isPatching = true;
-    try {
-      stmtEl.querySelectorAll(".pay-stat").forEach(card => {
-        const label = (card.querySelector("small")?.textContent || "").trim().toLowerCase();
-        const b = card.querySelector("b");
-        if (!b) return;
-
-        if (label === "dues" || label === "current dues") {
-          b.textContent = `₹${fmt(row.due)}`;
-        } else if (label.includes("admin-approved payment")) {
-          b.textContent = `₹${fmt(row.paid)}`;
-        } else if (label === "refund" || label === "refunds") {
-          b.textContent = `₹${fmt(row.refundedTotal)}`;
-        } else if (label.includes("carry forward") || label.includes("outstanding")) {
-          const sm = card.querySelector("small");
-          if (sm) sm.textContent = row.balance < 0 ? "Carry Forward (Credit)" : "Outstanding Due";
-          b.textContent = row.balance < 0 ? `-₹${fmt(-row.balance)}` : `₹${fmt(row.balance)}`;
-          b.style.color = row.balance <= 0 ? "#166534" : "#b45309";
-        } else if (label === "type") {
-          b.textContent = row.exempt ? "FIXED" : "DYNAMIC";
-        }
-      });
-    } finally {
-      _isPatching = false;
-    }
-  }
-
-  function installObservers() {
-    const watch = (id, fn) => {
-      const el = document.getElementById(id);
-      if (!el || el.__mrpspObserved) return;
-      el.__mrpspObserved = true;
-      new MutationObserver(() => {
-        if (_isPatching || !_masterModel) return;
-        fn(_masterModel);
-      }).observe(el, { childList: true, subtree: true });
-    };
-    watch("mrpspStudentWiseSummary", patchStudentWiseInPlace);
-    watch("mrpspStudentWiseTable", patchStudentWiseInPlace);
-    watch("mrpspDuesStatement", patchDuesStatementInPlace);
-  }
-
-  async function addOrOverwriteExemption() {
-    if (!window.isAdmin || !window.auth?.currentUser) return alert("Administrator access required.");
-    const uid = document.getElementById("mrpspExemptStudent")?.value;
-    const amount = Number(document.getElementById("mrpspExemptAmount")?.value);
-    const startDate = document.getElementById("mrpspExemptStartDate")?.value;
-    const endDate = document.getElementById("mrpspExemptEndDate")?.value;
-    const reason = (document.getElementById("mrpspExemptReason")?.value || "").trim();
-
-    const m = await syncMaster(true);
-    const student = m.students.find(s => s.uid === uid);
-    if (!student) return alert("Select a student or Project Head.");
-    if (!Number.isFinite(amount) || amount <= 0) return alert("Enter fixed dues greater than zero.");
-    if (!startDate || !endDate) return alert("Select both start date and end date.");
-
-    const startAt = new Date(startDate + "T00:00:00").getTime();
-    const endAt = new Date(endDate + "T23:59:59.999").getTime();
-    if (!Number.isFinite(startAt) || !Number.isFinite(endAt) || endAt < startAt) return alert("End date must be on or after start date.");
-    if (endAt > startAt + 25 * 24 * 60 * 60 * 1000 - 1) return alert("Maximum 25 calendar days allowed.");
-    if (!reason) return alert("Reason is required.");
-
-    const prevMemberFixed = m.exemptions.filter(x => x.studentUid === uid).reduce((s, x) => s + Number(x.amount ?? x.fixedAmount ?? 0), 0);
-    if (amount > Math.max(0, m.assetTotal - Math.max(0, m.exemptionTotal - prevMemberFixed))) {
-      return alert("Fixed amount exceeds remaining purchase & expense total.");
-    }
-
-    const fb = window.fmFirebase;
-    const exSnap = await fb.get(window.projectAwareRef("memberPayment/exemptions"));
-    const removals = [];
-    if (exSnap.exists()) {
-      exSnap.forEach(c => {
-        if ((c.val() || {}).studentUid === uid) {
-          removals.push(fb.remove(window.projectAwareRef(`memberPayment/exemptions/${c.key}`)));
-        }
-      });
-    }
-    if (removals.length) await Promise.all(removals);
-
-    await fb.push(window.projectAwareRef("memberPayment/exemptions"), {
-      studentUid: uid,
-      studentName: student.displayName,
-      amount: Number(amount.toFixed(2)),
-      reason,
-      status: "ACTIVE",
-      periodStartDate: startDate,
-      periodEndDate: endDate,
-      periodStartAt: startAt,
-      periodEndAt: endAt,
-      createdAt: Date.now(),
-      createdBy: window.auth.currentUser.uid,
-      createdByEmail: window.auth.currentUser.email || ""
-    });
-
-    document.getElementById("mrpspExemptAmount").value = "";
-    document.getElementById("mrpspExemptEndDate").value = "";
-    document.getElementById("mrpspExemptReason").value = "";
-
-    const updated = await syncMaster(true);
-    renderDueBreakupOnly(updated);
-    patchStudentWiseInPlace(updated);
-    patchDuesStatementInPlace(updated);
-    alert("Fixed dues saved & synced.");
-  }
-
-  async function deleteExemption(exemptionKey, memberName) {
-    if (!window.isAdmin || !exemptionKey) return;
-    if (!confirm(`Delete fixed due for ${memberName || "this member"}?`)) return;
-    await window.fmFirebase.remove(window.projectAwareRef(`memberPayment/exemptions/${exemptionKey}`));
-    const updated = await syncMaster(true);
-    renderDueBreakupOnly(updated);
-    patchStudentWiseInPlace(updated);
-    patchDuesStatementInPlace(updated);
-  }
-
-  async function resetAllFixedDues() {
-    if (!window.isAdmin) return;
-    if (!confirm("Reset ALL fixed dues? All purchases, expenses, payments, and refunds are preserved.")) return;
-    await window.fmFirebase.remove(window.projectAwareRef("memberPayment/exemptions"));
-    const updated = await syncMaster(true);
-    renderDueBreakupOnly(updated);
-    patchStudentWiseInPlace(updated);
-    patchDuesStatementInPlace(updated);
-    alert("All fixed dues cleared.");
-  }
-
-  function installMasterAuthority() {
-    installObservers();
-
-    window.mrpspBuildDues = () => _masterModel || {
-      students: [], rows: [], assetTotal: 0, exemptionTotal: 0,
-      remainingDynamic: 0, exemptCount: 0, liableCount: 0, perStudent: 0,
-      exemptions: [], allExemptions: [], finance: []
-    };
-    window.mrpspSyncMasterDueBreakup = () => syncMaster(true);
-    window.mrpspRenderDueBreakup = async () => renderDueBreakupOnly(await syncMaster(true));
-    window.mrpspAddExemptContribution = addOrOverwriteExemption;
-    window.mrpspDeleteExemptContribution = deleteExemption;
-    window.mrpspResetAllFixedDues = resetAllFixedDues;
-
-    if (!window.__mrpspMasterDashWrapped) {
-      window.__mrpspMasterDashWrapped = true;
-      const origDash = window.mrpspLoadMemberPaymentDashboard;
-      window.mrpspLoadMemberPaymentDashboard = async function (mode) {
-        const m = await syncMaster(true);
-        if (mode === "breakup") {
-          // Skip origDash on breakup to eliminate flickering completely
-          renderDueBreakupOnly(m);
-          return;
-        }
-        if (typeof origDash === "function") {
-          await origDash(mode);
-        }
-        if (mode === "studentwise") patchStudentWiseInPlace(m);
-        if (mode === "dues") patchDuesStatementInPlace(m);
-      };
-    }
-
-    console.log("✅ [MRPSP] Master Payment Authority active (zero-flicker + in-place sync).");
-  }
-
-  if (document.readyState === "complete") {
-    setTimeout(installMasterAuthority, 500);
-  } else {
-    window.addEventListener("load", () => setTimeout(installMasterAuthority, 500));
-  }
-})();
-</script>
-  <script>
-(function () {
-  if (window.__mrpspTabRescue) return;
-  window.__mrpspTabRescue = true;
-  function rescueSwitchTab(tabId) {
-    document.querySelectorAll('[id^="tab-"]').forEach(el => {
-      el.classList.toggle('hidden', el.id !== 'tab-' + tabId);
-    });
-    document.querySelectorAll('.nav-btn').forEach(btn => {
-      const oc = btn.getAttribute('onclick') || '';
-      btn.classList.toggle('active', oc.includes("'" + tabId + "'") || oc.includes('"' + tabId + '"'));
-    });
-    document.querySelectorAll('#scanSuccessOverlay, #printableReportContainer').forEach(el => {
-      el.classList.add('hidden');
-    });
-  }
-  window.addEventListener('error', () => {
-    if (typeof window.switchTab !== 'function' || window.switchTab._isRescue) {
-      window.switchTab = rescueSwitchTab;
-      window.switchTab._isRescue = true;
-    }
-  });
-  document.addEventListener('click', (e) => {
-    const btn = e.target.closest('.nav-btn[onclick]');
-    if (!btn) return;
-    const m = (btn.getAttribute('onclick') || '').match(/switchTab\(['"]([^'"]+)['"]\)/);
-    if (!m) return;
-    const target = document.getElementById('tab-' + m[1]);
-    if (target && target.classList.contains('hidden')) {
-      setTimeout(() => {
-        if (target.classList.contains('hidden')) rescueSwitchTab(m[1]);
-      }, 0);
-    }
-  }, true);
-})();
 </script>
 </body>
 </html>
