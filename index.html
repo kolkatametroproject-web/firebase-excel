@@ -21858,7 +21858,7 @@ window.mrpspComputeDueBreakup = async function () {
   };
 };
 
-// Admin: Apply new fixed due exemption
+// Admin: Apply new fixed due exemption (ALWAYS overwrites any previous exemption for this member)
 window.mrpspAddExemptContribution = async function () {
   if (!window.isAdmin) return alert('Administrator access required.');
 
@@ -21869,16 +21869,41 @@ window.mrpspAddExemptContribution = async function () {
   const reason = (document.getElementById('mrpspExemptReason')?.value || '').trim();
 
   if (!uid) return alert('Please select a student or Project Head.');
-  if (!Number.isFinite(fixedAmount) || fixedAmount <= 0) return alert('Enter a valid fixed due amount greater than 0.');
+  if (!Number.isFinite(fixedAmount) || fixedAmount <= 0) {
+    return alert('Enter a valid fixed due amount greater than 0.');
+  }
   if (!startDate) return alert('Select an exemption start date.');
 
   const startMs = Date.parse(startDate + 'T00:00:00');
+  if (Number.isNaN(startMs)) return alert('Invalid start date.');
+
   const maxEndStr = new Date(startMs + 25 * 24 * 60 * 60 * 1000).toLocaleDateString('en-CA');
   const endDate = endDateRaw && endDateRaw <= maxEndStr ? endDateRaw : maxEndStr;
 
   if (endDate < startDate) return alert('End date cannot be earlier than start date.');
 
   try {
+    // 1. Remove any previous exemption records for this member so the new one overwrites it
+    const existingSnap = await get(projectAwareRef(window.MRPSP_EXEMPTION_PATH));
+    const removals = [];
+    let overwrittenCount = 0;
+
+    if (existingSnap.exists()) {
+      existingSnap.forEach(c => {
+        const ex = c.val() || {};
+        const exUid = ex.studentUid || ex.uid || c.key;
+        if (exUid === uid) {
+          overwrittenCount += 1;
+          removals.push(remove(projectAwareRef(`${window.MRPSP_EXEMPTION_PATH}/${c.key}`)));
+        }
+      });
+    }
+
+    if (removals.length) {
+      await Promise.all(removals);
+    }
+
+    // 2. Save the new fixed-dues exemption
     await push(projectAwareRef(window.MRPSP_EXEMPTION_PATH), {
       studentUid: uid,
       fixedAmount: Number(fixedAmount.toFixed(2)),
@@ -21888,7 +21913,9 @@ window.mrpspAddExemptContribution = async function () {
       reason: reason || 'Period-based fixed dues',
       active: true,
       status: 'ACTIVE',
+      overwrotePrevious: overwrittenCount > 0,
       createdAt: Date.now(),
+      updatedAt: Date.now(),
       createdBy: auth.currentUser?.email || 'Admin'
     });
 
@@ -21896,14 +21923,18 @@ window.mrpspAddExemptContribution = async function () {
     document.getElementById('mrpspExemptEndDate').value = '';
     document.getElementById('mrpspExemptReason').value = '';
 
-    alert('✅ Fixed due exemption applied.');
+    alert(
+      overwrittenCount > 0
+        ? '✅ Previous fixed-dues period overwritten with the new one.'
+        : '✅ Fixed due exemption applied.'
+    );
     await window.mrpspRenderDueBreakup();
   } catch (err) {
     console.error('mrpspAddExemptContribution error:', err);
     alert('Could not apply exemption: ' + (err?.message || err));
   }
 };
-
+  
 // Admin: Delete any currently active fixed exemption anytime
 window.mrpspDeleteExemptContribution = async function (exemptionKey, memberName) {
   if (!window.isAdmin) return alert('Administrator access required.');
